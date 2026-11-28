@@ -2357,12 +2357,20 @@ public class KvStoreDatabase implements Database {
         while (i < finalizedRoots.size() && (i - start) < TX_BATCH_SIZE) {
           final Bytes32 blockRoot = finalizedRoots.get(i);
 
-          addFinalizedBlock(blockRoot, finalizedBlocks, updater, initialBlockRoot);
+          final Optional<UInt64> maybeBlockSlot =
+              addFinalizedBlock(blockRoot, finalizedBlocks, updater, initialBlockRoot);
           updateExecutionPayloadEnvelopeOfFinalizedBlock(
               blockRoot, blindedExecutionPayloads, orphanedExecutionPayloadRoots, updater);
 
+          // A storage that holds the finalized states needs a state here only to index state
+          // roots, and reading one back can be costly (a state diff reconstruction): the newly
+          // finalized state and one per stretch of its state roots vector are enough
+          final boolean readStoredState =
+              !hotStateStorage.holdsFinalizedStates()
+                  || i == finalizedRoots.size() - 1
+                  || maybeBlockSlot.map(recorder::isStateDue).orElse(true);
           Optional.ofNullable(finalizedStates.get(blockRoot))
-              .or(() -> getHotState(blockRoot))
+              .or(() -> readStoredState ? getHotState(blockRoot) : Optional.empty())
               .ifPresent(
                   state -> {
                     hotStateStorage.addFinalizedState(updater, blockRoot, state);
@@ -2409,7 +2417,7 @@ public class KvStoreDatabase implements Database {
     }
   }
 
-  private void addFinalizedBlock(
+  private Optional<UInt64> addFinalizedBlock(
       final Bytes32 blockRoot,
       final Map<Bytes32, SignedBeaconBlock> finalizedBlocks,
       final FinalizedUpdater updater,
@@ -2417,20 +2425,22 @@ public class KvStoreDatabase implements Database {
     final SignedBeaconBlock block = finalizedBlocks.get(blockRoot);
     if (block != null) {
       addFinalizedBlock(block, updater);
-      return;
+      return Optional.of(block.getSlot());
     }
 
     final Optional<Bytes> rawBlock = dao.getHotBlockAsSsz(blockRoot);
     if (rawBlock.isPresent()) {
       final UInt64 slot = BeaconBlockInvariants.extractSignedBlockContainerSlot(rawBlock.get());
       updater.addFinalizedBlockRaw(slot, blockRoot, rawBlock.get());
-      return;
+      return Optional.of(slot);
     }
 
     // If block is missing and doesn't match the initial anchor, throw
     if (initialBlockRoot.filter(r -> r.equals(blockRoot)).isEmpty()) {
       throw new IllegalStateException("Missing finalized block");
     }
+
+    return Optional.empty();
   }
 
   /**
