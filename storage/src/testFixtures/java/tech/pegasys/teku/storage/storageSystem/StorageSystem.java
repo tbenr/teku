@@ -219,22 +219,32 @@ public class StorageSystem implements AutoCloseable {
   }
 
   public StorageSystem restarted(final StateStorageMode storageMode) {
-    return restarted(storageMode, Optional.empty());
+    return restarted(storageMode, Optional.empty(), Optional.empty());
   }
 
   /** Restarts with state diff storage requested ({@code true}) or not by the configuration. */
   public StorageSystem restartedWithStateDiffs(final boolean stateDiffsEnabled) {
-    return restarted(storageMode, Optional.of(stateDiffsEnabled));
+    return restarted(storageMode, Optional.of(stateDiffsEnabled), Optional.empty());
+  }
+
+  /**
+   * Restarts with another retention window for the finalized states of an archive database with
+   * state diff storage, in slots; 0 keeps all finalized history.
+   */
+  public StorageSystem restartedWithStateDiffRetainedSlots(final long stateDiffRetainedSlots) {
+    return restarted(storageMode, Optional.empty(), Optional.of(stateDiffRetainedSlots));
   }
 
   private StorageSystem restarted(
-      final StateStorageMode storageMode, final Optional<Boolean> stateDiffsEnabled) {
+      final StateStorageMode storageMode,
+      final Optional<Boolean> stateDiffsEnabled,
+      final Optional<Long> stateDiffRetainedSlots) {
     try {
       database.close();
     } catch (Exception e) {
       throw new RuntimeException(e);
     }
-    return restartedSupplier.restart(storageMode, stateDiffsEnabled);
+    return restartedSupplier.restart(storageMode, stateDiffsEnabled, stateDiffRetainedSlots);
   }
 
   public CombinedChainDataClient combinedChainDataClient() {
@@ -258,7 +268,12 @@ public class StorageSystem implements AutoCloseable {
     /**
      * @param stateDiffsEnabled the state diffs flag of the restarted database, or empty to keep the
      *     current one
+     * @param stateDiffRetainedSlots the state diff retention window of the restarted database, or
+     *     empty to keep the current one
      */
-    StorageSystem restart(StateStorageMode storageMode, Optional<Boolean> stateDiffsEnabled);
+    StorageSystem restart(
+        StateStorageMode storageMode,
+        Optional<Boolean> stateDiffsEnabled,
+        Optional<Long> stateDiffRetainedSlots);
   }
 }

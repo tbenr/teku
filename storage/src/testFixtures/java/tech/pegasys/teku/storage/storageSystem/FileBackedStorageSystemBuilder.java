@@ -174,9 +174,10 @@ public class FileBackedStorageSystemBuilder {
   }
 
   private StorageSystem.RestartedStorageSupplier createRestartSupplier() {
-    return (mode, stateDiffs) -> {
+    return (mode, stateDiffs, retainedSlots) -> {
       final FileBackedStorageSystemBuilder copy = copy().storageMode(mode);
       stateDiffs.ifPresent(copy::stateDiffsEnabled);
+      retainedSlots.ifPresent(copy::stateDiffRetainedSlots);
       return copy.build();
     };
   }

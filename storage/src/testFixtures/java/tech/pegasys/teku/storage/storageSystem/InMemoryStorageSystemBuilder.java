@@ -182,9 +182,10 @@ public class InMemoryStorageSystemBuilder {
   }
 
   private StorageSystem.RestartedStorageSupplier createRestartSupplier() {
-    return (mode, stateDiffs) -> {
+    return (mode, stateDiffs, retainedSlots) -> {
       final InMemoryStorageSystemBuilder copy = copy().storageMode(mode);
       stateDiffs.ifPresent(copy::stateDiffsEnabled);
+      retainedSlots.ifPresent(copy::stateDiffRetainedSlots);
       copy.reopenDatabases();
       return copy.build();
     };
