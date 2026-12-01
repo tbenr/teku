@@ -1684,7 +1684,9 @@ checkpoint nodes went through the DAG.
       fix: drain through the window path (target start = the anchor epoch,
       clear the start once caught up), or reject the transition; test it
       across a restart with history spanning a snapshot boundary.
-      **Fixed by the drain of entry 97 (2026-12-01).**
+      **Fixed by entry 98 (2026-12-01): the transition is refused at startup
+      and the offline `prune-state-diffs` deletes the archive's nodes. Entry
+      97's drain, which fixed it first, is removed.**
     - **A read racing a window advance reports a verification failure (P2;
       ours low).** `CommittedNodeReader` reads each node and its supernodes in
       separate DAO calls, queries run on another runner than updates, and
@@ -2108,9 +2110,10 @@ branch is cut yet.
     printed but does not fail the command, because entry 88's "archive to
     prune" finding is unfixed and the command is a deploy gate on live boxes.
     **It should become a problem once entry 88 is fixed.** The fixes of
-    entries 88 and 89 stay parked (entry 87). **Entry 97 fixes entry 88's
-    archive-to-prune finding; the warning stays one, for the fork-child leak
-    below.**
+    entries 88 and 89 stay parked (entry 87). **Entry 98 fixes entry 88's
+    archive-to-prune finding (refused at startup, offline
+    `prune-state-diffs`, replacing entry 97's drain); the warning stays one,
+    for the fork-child leak below on a windowed archive.**
 
     **What a retained node is, from the retention code.** The retained nodes
     are the reconstruction chains (parent pointers down to a snapshot) of
@@ -2206,7 +2209,7 @@ branch is cut yet.
 
 ## Archive to prune drain (2026-12-01, on tip 94f5397703)
 
-97. **RULING (Enrico), then DERIVED. A state diff archive switched to prune mode deletes the finalized nodes archive mode kept, at most 256 epochs per finalization, through the window path; minimal mode is refused until that is done.**
+97. **RULING (Enrico), then DERIVED. A state diff archive switched to prune mode deletes the finalized nodes archive mode kept, at most 256 epochs per finalization, through the window path; minimal mode is refused until that is done. Superseded by 98.**
 
     **Ruling.** Enrico un-parked the second finding of entry 88 and decided:
     archive to prune drains through the window path, archive to minimal is
@@ -2394,3 +2397,192 @@ branch is cut yet.
 
     **Not done.** No run on a real database or on mainnet: the numbers above
     are from the minimal-spec tests only.
+
+## Archive to prune as an offline step (2026-12-01, on tip 94f5397703)
+
+98. **RULING (Enrico), then DERIVED. Archive to prune and archive to minimal are an explicit offline step: startup refuses both while a window start is recorded, `teku debug-tools db prune-state-diffs` deletes the archive's nodes, and entry 97's drain is removed.**
+
+    **Ruling.** Enrico decided that leaving archive mode is an explicit
+    offline step rather than a drain spread over finalizations: prune and
+    minimal mode refuse a database that holds archive mode's finalized
+    states, and an offline tool deletes them. The drain of entry 97 goes.
+    Everything below is derived, from a plan prototyped by the reviewer.
+
+    **Invariant restored.** Only an archive database has a window start.
+    `StateDiffHotStateStorage.checkStorageMode`, kept from entry 97 and
+    generalized to `!storageMode.storesFinalizedStates() &&
+    windowStart.isPresent()`, refuses prune and minimal mode at open
+    (unrecoverable), naming the start epoch, the mode and the command:
+    "State diff storage holds finalized states kept in archive mode (from
+    epoch N), which PRUNE mode does not keep. Stop the node and run `teku
+    debug-tools db prune-state-diffs --data-path=<data path>
+    --network=<network>` to delete them, then start again; or keep running
+    with --data-storage-mode=archive." So the prune branch of
+    `finalizedRetention` is one line again, `anchorChain()`, and no longer
+    reads the start; the old `clearWindowStart()` there (pre-drain) is gone
+    too, since a prune database can no longer have a start to drop.
+
+    **Rollback of entry 97, by file.** Back to their text at `94f5397703`:
+    `FinalizedRetention`, `StateDiffMetrics` (the gauge is archive-only again,
+    no NaN on clear), `KvStoreCombinedDao`. `StateDiffDagTransaction` loses
+    `windowStartCleared`, its reset and the commit hook, and the
+    `onAnchorFinalized` javadoc change; `clearWindowStart` is in its pre-drain
+    form, its javadoc now naming the offline prune as its user, and the new
+    package-private `deleteNode` is added. `StateDiffHotStateStorage` is the
+    pre-drain file plus: the class javadoc paragraph on the invariant,
+    `checkStorageMode`, the one-line prune branch (start read moved below
+    it), `anchorAndHotBlockRoots`, `pruneNodes` and its helper. Removed from
+    it: the drain paragraphs of the class, `MAX_WINDOW_STEP_EPOCHS` and
+    `finalizedRetention` javadocs, the unguarded `recordWindowStart` (back
+    under `if (storesFinalizedStates)`), the drain branch with its two INFO
+    lines and the node-less advance, `windowRetention` (inlined back), and the
+    `retentionSeeds` change. Kept from entry 97, unchanged: the
+    `KvStoreDatabase` call to `checkStorageMode` (only its `@throws` text
+    now says prune or minimal), `VersionedDatabaseFactory`'s save-after-open
+    rule and `closingOnFailure`. The save-after-open rule is now
+    load-bearing: the tool opens the database in the mode recorded in
+    `data-storage-mode.txt`, like every `debug-tools db` command, and a
+    refused prune or minimal start leaves ARCHIVE there. `closingOnFailure`
+    stays because the refusal is the normal path of every such switch and
+    file-backed tests reopen the directory in the same JVM; it was reviewed
+    and tested with entry 97.
+
+    **The tool.** `teku debug-tools db prune-state-diffs` (`--data-path`,
+    `--network`, like `verify-state-diffs`), backed by
+    `Database.pruneStateDiffs(progress)` → `HotStateStorage.pruneNodes` →
+    `StateDiffHotStateStorage.pruneNodes`; legacy storage and `NoOpDatabase`
+    throw `IllegalStateException("State diff storage is not active")`. Offline
+    only, said in the javadoc, and wired only to the CLI. In order:
+    1. Seeds: `anchorAndHotBlockRoots()`, the finalized checkpoint root (from
+       the checkpoint, since its block may be absent, entry 89) and the keys
+       of `streamHotBlocksAsSsz()`. `retentionSeeds` (verify) now takes its
+       last two seeds from the same method: the same seed set as before,
+       since seeds without a node are ignored by both, and one stream of the
+       hot blocks instead of one hot block read per stored node.
+    2. `StateDiffDag.chainRoots(dao, seeds)` walks the parent pointers of
+       each seed to its snapshot, stopping at a root already collected, and
+       throws `StateDiffVerificationException` on a missing or undecodable
+       link. The tool then also requires the anchor's own node: without it
+       every finalized node would be deleted. Either failure becomes an
+       unrecoverable `DatabaseStorageException` ("Cannot tell the state diff
+       nodes to keep: … Nothing was deleted. Run … verify-state-diffs …"),
+       before any write. Retention here does not rely on decision 43: the
+       retained set is the union of the chains, loaded first.
+    3. If a start is recorded and differs from the anchor epoch, it is set to
+       the anchor epoch in its own transaction.
+    4. `StateDiffDag.deleteNodesExcept` streams the node column once and
+       deletes each record outside the retained set from the bytes the stream
+       just read (`StateDiffDagTransaction.deleteNode` primes the record memo,
+       then `deleteNodes` releases the supernode references as for any pruned
+       node), in transactions of `DELETION_BATCH_NODES` = 64 deleted nodes,
+       reporting running totals (`StateDiffPruneReport(nodes, deletedNodes,
+       deletedNodeBytes)`, supernode bytes not counted) after each. Why one
+       pass: a key-only scan of the node column loads the blob values anyway
+       (BlobDB), so collecting the keys first and reading each record again to
+       delete it would read every deleted record twice. Iterating while
+       committing deletions was checked on the in-memory, RocksDB and LevelDB
+       contexts.
+    5. If a start was recorded, it is cleared in its own transaction.
+    The CLI prints "Deleted D of N nodes read so far" per batch, the totals,
+    then the `verify-state-diffs` report, and that the database can now start
+    with `--data-storage-mode=prune` or `minimal`, `compact-db` reclaiming the
+    space at once. Exit codes: 0; 1 when the database cannot be opened,
+    nothing could be deleted, or the verify afterwards has a problem; 2
+    without state diff storage. A refused open prints one hint: if it was
+    refused for its storage mode (a mode file that is not ARCHIVE while a
+    start is recorded), start once with `--data-storage-mode=archive`, stop
+    and rerun. No confirmation flag, like `delete-hot-blocks`.
+
+    **Interrupted run.** Whole nodes are deleted with their references (one
+    transaction per batch), and the start is the anchor epoch: an archive
+    open serves the anchor and nothing below it, so no read meets a deleted
+    node; prune and minimal stay refused ("from epoch <anchor>"); verify lists
+    the leftovers as unretained and reports missing parents among them only,
+    so it exits 1 until the tool is run again, which finishes and clears the
+    start.
+
+    **After a full run.** The stored nodes are the anchor's chain and the hot
+    chains. Verify run by the tool reads "not checked" (opened in archive
+    mode without a start) until the node has started once in prune or
+    minimal mode, where the unretained list is empty. The fork-child node of
+    entry 96 and an unindexed anchor snapshot (entry 89) are deleted unless
+    on a kept chain. On a windowed archive (start S, oldest node O below S),
+    the sweep ignores S: O and its chain go unless on a kept chain. On a prune
+    or minimal database without a start the tool is a safe sweep of
+    unretained nodes that sets and clears nothing. The archive branch of
+    `finalizedRetention`, `findCheckpointNode`, `checkpointRoots` and
+    `FinalizedChainMaintenance` are unchanged against `94f5397703`.
+
+    **Limits.** The tool reads every node once plus the hot blocks; its time
+    on a mainnet archive is not measured, and the space returns only with
+    compaction. An undecodable node is deleted without releasing its
+    supernode references (the existing `deleteNodes` behaviour, a leak), and
+    the verify that follows exits 1. A broken anchor or hot chain blocks the
+    tool: inspect with verify, or keep archive mode until that node is
+    finalized or pruned. `unretainedNodes` stays a warning on every mode
+    (entry 96's ruling; on prune and minimal such nodes can no longer arise
+    legitimately, so making it a problem there is an open question).
+
+    **Tests.** `StateDiffDatabaseTest`, each in the six state diff contexts
+    (minimal spec):
+    - the seven drain tests and
+      `stateDiffs_archiveWindowKeepsItsStartOverEpochsWithoutNodes` are
+      removed, with `finalizeArchiveWithGapAtEpoch321`,
+      `finalizeArchiveWithNodelessEpochsAtEpoch605` and `windowStartGauge`;
+    - `stateDiffs_archiveIsRefusedInPruneAndMinimalModeUntilPruned`: both
+      modes refused, unrecoverable, naming "from epoch 0", the mode and the
+      command; archive then reopens with start 0 and the same 41 nodes and
+      serves its history;
+    - `stateDiffs_prunedArchiveKeepsOnlyAnchorChainAndHotNodesIn{Prune,Minimal}Mode`:
+      the tool reads 41 nodes and deletes 30, the last progress equals the
+      report, no start, 11 nodes left (`pruneRetainedNodes(36, 40)`);
+      restarted in the mode, verify is clean with an empty unretained list
+      and the anchor's hot state reads; finalizing 38, then 50 after
+      extending to 52, keeps the prune set (8 nodes); a second run reads 8
+      and deletes nothing;
+    - `stateDiffs_prunedArchiveWindowLosesItsOldestChain`: a 3-epoch window
+      at start 15 with 23 nodes; the tool deletes 15 and leaves 8; prune
+      finalization of 21 after a restart;
+    - `stateDiffs_interruptedPruneLeavesAnArchiveStartingAtTheAnchor`: 100
+      one-block epochs, 101 nodes, epoch 98 finalized; a progress callback
+      that throws after the first batch leaves 37 nodes (64 deleted) and
+      start 98; prune refused "from epoch 98"; archive reads the anchor slot
+      and nothing below; verify: unretained = the leftovers, missing parents a
+      non-empty subset of them, the anchor reconstructs, no reference
+      problem; the rerun deletes the rest and clears the start; prune verify
+      clean;
+    - `stateDiffs_pruneDeletesNothingWhenAKeptChainCannotBeLoaded` (the
+      epoch 32 node of the anchor's chain deleted: "Missing parent node", and
+      "Nothing was deleted", nodes and start unchanged) and
+      `stateDiffs_pruneDeletesNothingWithoutANodeForTheAnchor` (added beyond
+      the prototype: with only the anchor's node deleted, the hot chains fail
+      first on it as a missing parent; with the hot nodes deleted too, the
+      anchor guard fires. The prototype's mutation run had shown that guard
+      untested);
+    - `stateDiffs_pruneDeletesNodeOfCanonicalBlockLeftByForkChildOnArchive`:
+      verify lists the fork parent on a windowed archive; the tool deletes
+      it and prune verify is clean.
+    The test file also uses `finalizeCheckpointOfEpoch` at the 21 call sites
+    that finalized the checkpoint block of an epoch by hand (mechanical).
+    Unit tests: `KvStoreDatabaseTest` (both modes refused with the flag on
+    and off, the refused open closed the store; after `pruneStateDiffs`
+    returns (1, 0, 0) the start is gone and every mode opens; legacy storage
+    throws `IllegalStateException`), `StateDiffDagTest` (the NaN gauge test
+    removed; `chainRoots` over shared chains with a seed without a node and
+    on a missing parent; `deleteNodesExcept` over 84 nodes interrupted after
+    64 with consistent reference counts, then run again down to the retained
+    set), `VersionedDatabaseFactoryTest` (both modes refused with the file
+    still ARCHIVE; reopened in archive, pruned, then minimal opens and the
+    file reads MINIMAL).
+
+    **Run by hand.** The command end to end on a RocksDB database written by a
+    local interop node (minimal preset, archive with state diffs, finalized
+    to epoch 19): the node refused to start in prune mode with the message
+    above and left `data-storage-mode.txt` at ARCHIVE; the command opened it,
+    deleted 14 of 21 nodes, verified clean and exited 0; a second run deleted
+    nothing; the node then started in prune mode and `verify-state-diffs`
+    reported no unretained node.
+
+    **Not done.** No run on a real network database or on mainnet, and no
+    interrupted run on a real database (the tests cover it). The CLI command
+    has no automated test (as `verify-state-diffs`).
