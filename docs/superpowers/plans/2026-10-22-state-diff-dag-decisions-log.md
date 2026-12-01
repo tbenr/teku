@@ -2099,3 +2099,97 @@ branch is cut yet.
     two stall lengths with different designs, so no slope; minimal preset
     and 160 validators, so no mainnet cost. The delete of entry 89 was
     exercised once, on 68 small nodes.
+
+## Verify reports unretained nodes (2026-12-01, on tip d033de41ef)
+
+96. **DERIVED, severity a RULING (Enrico). `verify-state-diffs` lists the stored nodes that nothing retains, as a warning outside `hasProblems()`.**
+    Asked for by Enrico, with the severity decided beforehand: the list is
+    printed but does not fail the command, because entry 88's "archive to
+    prune" finding is unfixed and the command is a deploy gate on live boxes.
+    **It should become a problem once entry 88 is fixed.** The fixes of
+    entries 88 and 89 stay parked (entry 87).
+
+    **What a retained node is, from the retention code.** The retained nodes
+    are the reconstruction chains (parent pointers down to a snapshot) of
+    these seeds, chosen in `StateDiffHotStateStorage.retentionSeeds`:
+    - **Every mode:** the node of the finalized checkpoint root, taken from
+      the checkpoint and not from the blocks, since a checkpoint-synced anchor
+      can have no stored block (entry 89); and every node whose block root is
+      a hot block (`getHotBlockAsSsz`, no deserialization). Prune retention
+      deletes the previous anchor's chain and the newly finalized roots
+      outside the new anchor's chain, and the nodes of pruned fork blocks, so
+      nothing else survives a prune finalization except what it never visits.
+    - **Archive, window start recorded:** the finalized nodes (in the
+      finalized block root index) after the start slot of the window start
+      epoch, and the oldest retained node `O`, found as the retention finds
+      it: `findCheckpointNode(windowStart, ZERO, has node)`. The code finds
+      `O` in `retainWindow` (the last of the window's checkpoint roots with a
+      node) and again at the next finalization through
+      `findCheckpointNode(previousStart, ZERO, hasNode)`, which walks down
+      checkpoint blocks with no lowest epoch: so `O` is not limited to one
+      checkpoint block below the start, as a reading of decisions 54 and 62
+      would suggest. With the two consecutive skips of entry 88's first
+      finding, `O` lies two blocks down and is still retained by the code,
+      so verify retains it too. The walk usually reads one block. The same
+      rule holds without a window (`retainedSlots` 0), whose recorded start
+      is where history begins.
+    - **Archive, no window start recorded** (switched from prune mode, before
+      its first archive finalization): not checked, reported as such. The
+      start, and so what is kept, is decided at that finalization.
+
+    **Why the block index for the nodes after the start.** One point read per
+    node instead of one block read per epoch (about 10,000 on the mainnet
+    archive). A first version also took `O` from the index, as "the latest
+    finalized node at or before the start slot", on the reasoning that every
+    stored node is a checkpoint block's. The review of this entry found that
+    false: `HotStatePersistencePolicy.CheckpointBlocks` writes a node for a
+    parent whenever an imported child crosses an epoch boundary from it, the
+    child of a fork included. With canonical `R(30) -> R'(31) -> C'(34)` and
+    an orphaned `B(33)` on `R`, both `R` and `R'` get a node for the same
+    epoch; `R` is canonical and finalized but no checkpoint block's, and no
+    canonical chain passes through it. In prune mode `R` is among the newly
+    finalized roots and is deleted. **On an archive with a window it is a
+    second leak, beside entry 88's:** once the window passes `R`, it is
+    neither among the window's checkpoint roots nor on the previous `O`'s
+    chain, so `retainWindow` never deletes it, and verify lists it (true
+    positive). So the warning becoming a problem once entry 88 is fixed
+    also needs this leak fixed (delete in `retainWindow` the finalized nodes
+    at or below the new start outside `O`'s chain, or write no node for a
+    parent whose crossing child is on a fork), or a windowed archive fails
+    the gate after such a reorg. With the index, verify could also pick `R`
+    as `O` when `R'`'s node was skipped, and then report `O`'s real chain;
+    taking `O` from the retention's own walk removes that. Corrupt nodes are
+    reported as corrupt, not as unretained; a chain stops at a missing or
+    undecodable link, so the nodes only reachable through it are listed too.
+
+    **Verified.** `StateDiffDatabaseTest`: archive to prune
+    (`finalizeArchiveAtEpoch36`, restart in prune, finalize 38) reports
+    exactly the checkpoint roots of epochs 1 to 15 and 17 to 31, equal to the
+    stored nodes less the chains of the anchor and of the hot nodes of epochs
+    39 and 40; back in archive mode with start 38, the same 30. Prune to
+    archive reports "not checked" before its first archive finalization.
+    Every other `assertStateDiffsVerify()` now also asserts an empty list,
+    the archive windows and the checkpoint-anchored archive included, and
+    passed with no exception needed. `StateDiffDagTest` covers the chain
+    walk, seeds without a node, the "not checked" case and a corrupt link.
+    Added after the review: two consecutive skipped nodes at the window start
+    (`O` two blocks down is retained, and stays on the next oldest node's
+    chain); verify midway through a window drain; the node of a canonical
+    block left by a fork child, deleted in prune mode and reported once a
+    window passes it; archive and prune databases started from a state-only
+    anchor (entry 89); and archive to prune before its first prune
+    finalization, which already applies prune mode's seeds. Not covered: a
+    repaired anchor in prune mode. The CLI output has no test (the command
+    has none).
+
+    **Seen in the code, not tested.** A state diff archive whose anchor
+    block is absent from the finalized index (entry 89) does not find that
+    anchor as `O` when the window first moves: `findCheckpointNode` gets no
+    checkpoint block for the start epoch, so the anchor snapshot is never a
+    deletion candidate and verify will list it once the window passes it
+    and no later chain goes through it. With blocks backfilled below such an
+    anchor, the same walk would read one block per epoch down to genesis
+    inside the hot transaction. Both concern a window move after a
+    checkpoint sync without the anchor block; not reproduced. Backfill
+    indexes the anchor block itself (`HistoricalBlockSyncService`), so the
+    state is short-lived.

@@ -20,8 +20,8 @@ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
 
 /**
  * The result of checking the stored state diff DAG: supernode reference counts recounted from the
- * stored nodes, supernode content against its hash, parent pointers, and a reconstruction of the
- * finalized anchor state.
+ * stored nodes, supernode content against its hash, parent pointers, a reconstruction of the
+ * finalized anchor state, and the stored nodes that nothing retains.
  *
  * @param nodeCount the number of stored nodes
  * @param supernodeCount the number of stored supernodes (their SSZ)
@@ -45,6 +45,12 @@ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
  * @param anchorReconstructionMillis the time the anchor reconstruction took
  * @param anchorReconstructionError why the anchor could not be reconstructed, empty when it was
  *     reconstructed and matched its recorded state root
+ * @param unretainedNodes decodable stored nodes that neither the finalized anchor, nor a hot node,
+ *     nor on an archive database the retention window keeps, directly or as a link of their
+ *     reconstruction chain: no read serves them and no retention rule deletes them. Empty when the
+ *     retained nodes are not defined: an archive database without a recorded window start. A
+ *     warning only, not part of {@link #hasProblems()}: switching an archive database to prune mode
+ *     leaves such nodes behind (decisions log entry 88)
  */
 public record StateDiffVerificationReport(
     long nodeCount,
@@ -59,7 +65,8 @@ public record StateDiffVerificationReport(
     Optional<Bytes32> anchorRoot,
     int anchorChainLength,
     long anchorReconstructionMillis,
-    Optional<String> anchorReconstructionError) {
+    Optional<String> anchorReconstructionError,
+    Optional<List<Bytes32>> unretainedNodes) {
 
   public StateDiffVerificationReport(
       final long nodeCount,
@@ -74,7 +81,8 @@ public record StateDiffVerificationReport(
       final Optional<Bytes32> anchorRoot,
       final int anchorChainLength,
       final long anchorReconstructionMillis,
-      final Optional<String> anchorReconstructionError) {
+      final Optional<String> anchorReconstructionError,
+      final Optional<List<Bytes32>> unretainedNodes) {
     this.nodeCount = nodeCount;
     this.supernodeCount = supernodeCount;
     this.refCountMismatches = List.copyOf(refCountMismatches);
@@ -88,6 +96,7 @@ public record StateDiffVerificationReport(
     this.anchorChainLength = anchorChainLength;
     this.anchorReconstructionMillis = anchorReconstructionMillis;
     this.anchorReconstructionError = anchorReconstructionError;
+    this.unretainedNodes = unretainedNodes.map(List::copyOf);
   }
 
   /** Whether the anchor state was reconstructed and matched its recorded state root. */
@@ -95,7 +104,10 @@ public record StateDiffVerificationReport(
     return anchorReconstructionError.isEmpty();
   }
 
-  /** Whether any check failed. */
+  /**
+   * Whether any check failed. Unretained nodes are a warning and do not count: see {@link
+   * #unretainedNodes()}.
+   */
   public boolean hasProblems() {
     return !refCountMismatches.isEmpty()
         || !missingSupernodes.isEmpty()

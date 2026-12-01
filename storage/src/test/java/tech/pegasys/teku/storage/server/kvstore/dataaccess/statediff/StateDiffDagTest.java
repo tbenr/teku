@@ -27,6 +27,7 @@ import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
+import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
 import org.apache.tuweni.bytes.Bytes;
@@ -60,6 +61,7 @@ import tech.pegasys.teku.spec.logic.common.statetransition.exceptions.EpochProce
 import tech.pegasys.teku.spec.logic.common.statetransition.exceptions.SlotProcessingException;
 import tech.pegasys.teku.spec.util.DataStructureUtil;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
+import tech.pegasys.teku.storage.server.StateDiffVerificationReport.CorruptNode;
 import tech.pegasys.teku.storage.server.kvstore.KvStoreAccessor;
 import tech.pegasys.teku.storage.server.kvstore.MockKvStoreInstance;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.CombinedKvStoreDao;
@@ -72,6 +74,10 @@ import tech.pegasys.teku.storage.server.kvstore.schema.V6SchemaCombinedSnapshot;
 class StateDiffDagTest {
 
   private static final int VALIDATOR_COUNT = 32;
+
+  /** Leaves the retention check out, for the tests of the other checks. */
+  private static final Function<Set<Bytes32>, Optional<Set<Bytes32>>> NOT_CHECKED =
+      nodeRoots -> Optional.empty();
 
   private Spec spec = TestSpecFactory.createMinimalElectra();
   private DataStructureUtil dataStructureUtil = new DataStructureUtil(spec);
@@ -1361,7 +1367,7 @@ class StateDiffDagTest {
     writeEpochs(0, 2);
     setFinalizedCheckpoint(2);
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
 
     assertThat(report.nodeCount()).isEqualTo(3);
     assertThat(report.supernodeCount()).isEqualTo(allSupernodeHashes().size()).isPositive();
@@ -1376,7 +1382,66 @@ class StateDiffDagTest {
     assertThat(report.anchorReconstructionOk()).isTrue();
     assertThat(report.anchorReconstructionMillis()).isNotNegative();
     assertThat(report.anchorReconstructionError()).isEmpty();
+    assertThat(report.unretainedNodes()).isEmpty();
     assertThat(report.hasProblems()).isFalse();
+  }
+
+  @Test
+  void verifyReportsNodesOutsideTheChainsOfTheRetentionSeeds() {
+    buildChain(3);
+    writeEpochs(0, 2);
+    setFinalizedCheckpoint(2);
+    final Bytes32 strayRoot = dataStructureUtil.randomBytes32();
+    update(
+        tx ->
+            tx.writeNode(
+                strayRoot,
+                withChangedValidator(states.get(0)),
+                epoch(0),
+                epoch(0),
+                List.of(),
+                false));
+    final List<Bytes32> anchorChain = dag.reconstructionChain(dao, roots.get(2));
+    final Set<Bytes32> expected = new HashSet<>(roots);
+    expected.add(strayRoot);
+    anchorChain.forEach(expected::remove);
+    final Set<Bytes32> selectedFrom = new HashSet<>();
+
+    final StateDiffVerificationReport report =
+        dag.verify(
+            dao,
+            nodeRoots -> {
+              selectedFrom.addAll(nodeRoots);
+              return Optional.of(Set.of(roots.get(2), dataStructureUtil.randomBytes32()));
+            });
+
+    assertThat(selectedFrom).containsExactlyInAnyOrderElementsOf(prepend(strayRoot, roots));
+    assertThat(report.unretainedNodes()).contains(expected.stream().sorted().toList());
+    // A warning, not a problem
+    assertThat(report.hasProblems()).isFalse();
+
+    final StateDiffVerificationReport retainingAll =
+        dag.verify(dao, nodeRoots -> Optional.of(Set.of(roots.get(2), strayRoot)));
+    assertThat(retainingAll.unretainedNodes()).contains(List.of());
+  }
+
+  @Test
+  void verifyRetainsNothingBelowAnUndecodableLink() {
+    buildChain(3);
+    writeEpochs(0, 2);
+    setFinalizedCheckpoint(2);
+    final List<Bytes32> anchorChain = dag.reconstructionChain(dao, roots.get(2));
+    assertThat(anchorChain).hasSize(3);
+
+    updateDao(updater -> updater.putStateDiffNode(anchorChain.get(1), Bytes.of(2, 2, 3)));
+
+    // The corrupt node is reported as such, not as unretained; the chain below it is cut off
+    final StateDiffVerificationReport report =
+        dag.verify(dao, nodeRoots -> Optional.of(Set.of(roots.get(2))));
+    assertThat(report.corruptNodes())
+        .extracting(CorruptNode::root)
+        .containsExactly(anchorChain.get(1));
+    assertThat(report.unretainedNodes()).contains(List.of(anchorChain.get(2)));
   }
 
   @Test
@@ -1389,7 +1454,7 @@ class StateDiffDagTest {
 
     updateDao(updater -> updater.setStateSupernodeRefCount(hash, count.plus(3)));
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     assertThat(report.refCountMismatches())
         .containsExactly(
             new StateDiffVerificationReport.RefCountMismatch(
@@ -1415,7 +1480,7 @@ class StateDiffDagTest {
           updater.putStateSupernode(orphanHash, ssz);
         });
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     // Deleting the supernode removed its count too
     assertThat(report.refCountMismatches())
         .containsExactly(
@@ -1462,7 +1527,7 @@ class StateDiffDagTest {
           updater.putStateSupernode(truncatedHash, truncated.slice(0, truncated.size() - 1));
         });
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     assertThat(report.supernodesHashChecked()).isEqualTo(hashes.size());
     assertThat(report.supernodeHashMismatches()).containsExactly(flippedHash, truncatedHash);
     assertThat(report.refCountMismatches()).isEmpty();
@@ -1569,7 +1634,7 @@ class StateDiffDagTest {
     // Bypasses the transaction, so the supernode references of the deleted node are not released
     updateDao(updater -> updater.deleteStateDiffNode(roots.get(1)));
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     assertThat(report.nodesWithMissingParent()).containsExactly(roots.get(2));
     assertThat(report.anchorReconstructionOk()).isFalse();
     assertThat(report.anchorChainLength()).isZero();
@@ -1585,7 +1650,7 @@ class StateDiffDagTest {
     // A record of the current version cut short in its header
     updateDao(updater -> updater.putStateDiffNode(roots.get(1), Bytes.of(2, 2, 3)));
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     assertThat(report.corruptNodes())
         .singleElement()
         .satisfies(
@@ -1607,7 +1672,7 @@ class StateDiffDagTest {
     final Bytes32 unknownRoot = dataStructureUtil.randomBytes32();
     updateDao(updater -> updater.setFinalizedCheckpoint(new Checkpoint(epoch(1), unknownRoot)));
 
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
 
     assertThat(report.anchorRoot()).contains(unknownRoot);
     assertThat(report.anchorReconstructionOk()).isFalse();
@@ -1631,7 +1696,7 @@ class StateDiffDagTest {
    * store no finalized checkpoint.
    */
   private void assertDagConsistent() {
-    final StateDiffVerificationReport report = dag.verify(dao);
+    final StateDiffVerificationReport report = dag.verify(dao, NOT_CHECKED);
     assertThat(
             List.of(
                 report.refCountMismatches(),

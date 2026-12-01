@@ -521,7 +521,45 @@ class StateDiffHotStateStorage implements HotStateStorage {
 
   @Override
   public StateDiffVerificationReport verify() {
-    return dag.verify(dao);
+    return dag.verify(dao, this::retentionSeeds);
+  }
+
+  /**
+   * The stored nodes, of {@code nodeRoots}, that the finalized retention keeps for themselves; the
+   * retained nodes are these and their reconstruction chains (decisions log entry 96):
+   *
+   * <ul>
+   *   <li>the finalized checkpoint's node, named by the checkpoint since its block may be absent;
+   *   <li>the nodes of the hot blocks;
+   *   <li>on an archive database, the nodes of the finalized blocks after the window start, and the
+   *       oldest retained node, found by the retention's own walk from the start.
+   * </ul>
+   *
+   * @return empty on an archive database without a recorded window start, whose retained nodes are
+   *     decided at its next finalization
+   */
+  private Optional<Set<Bytes32>> retentionSeeds(final Set<Bytes32> nodeRoots) {
+    final Set<Bytes32> seeds = new HashSet<>();
+    if (storesFinalizedStates) {
+      final Optional<UInt64> windowStart = dao.getStateDiffWindowStart();
+      if (windowStart.isEmpty()) {
+        return Optional.empty();
+      }
+      final UInt64 startSlot = spec.computeStartSlotAtEpoch(windowStart.get());
+      nodeRoots.stream()
+          .filter(
+              root ->
+                  dao.getSlotForFinalizedBlockRoot(root)
+                      .filter(slot -> slot.isGreaterThan(startSlot))
+                      .isPresent())
+          .forEach(seeds::add);
+      findCheckpointNode(
+              windowStart.get(), UInt64.ZERO, root -> Optional.of(root).filter(nodeRoots::contains))
+          .ifPresent(seeds::add);
+    }
+    dao.getFinalizedCheckpoint().map(Checkpoint::getRoot).ifPresent(seeds::add);
+    nodeRoots.stream().filter(root -> dao.getHotBlockAsSsz(root).isPresent()).forEach(seeds::add);
+    return Optional.of(seeds);
   }
 
   private record ReconstructedAnchor(Bytes32 blockRoot, BeaconState state) {}

@@ -177,15 +177,22 @@ public class StateDiffDag {
    * Checks the stored DAG: recounts the supernode references of every stored node against the
    * stored counts and supernodes, checks that the content of every referenced supernode hashes to
    * the hash it is stored under, checks that the parent of every node other than a snapshot is
-   * stored, and reconstructs the state of the finalized checkpoint. Reads every node and supernode,
-   * so it is meant for offline use.
+   * stored, reconstructs the state of the finalized checkpoint, and lists the decodable nodes
+   * outside the reconstruction chains of the nodes {@code retentionSeeds} selects. Reads every node
+   * and supernode, so it is meant for offline use.
+   *
+   * @param retentionSeeds selects, from the roots of the decodable stored nodes, those the
+   *     finalized retention keeps for themselves; empty when the retained nodes are not defined
    */
-  public StateDiffVerificationReport verify(final KvStoreCombinedDao dao) {
+  public StateDiffVerificationReport verify(
+      final KvStoreCombinedDao dao,
+      final Function<Set<Bytes32>, Optional<Set<Bytes32>>> retentionSeeds) {
     final Map<Bytes32, Long> referencingNodes = new HashMap<>();
     // One referencing entry per hash, with the slot of its node: what hashing the content needs
     final Map<Bytes32, SupernodeReference> supernodeReferences = new HashMap<>();
     final Map<Bytes32, Bytes32> parentRoots = new HashMap<>();
     final Set<Bytes32> nodeRoots = new HashSet<>();
+    final Set<Bytes32> decodedRoots = new HashSet<>();
     final List<CorruptNode> corruptNodes = new ArrayList<>();
     try (final Stream<ColumnEntry<Bytes32, Bytes>> nodes = dao.streamStateDiffNodes()) {
       nodes.forEach(
@@ -200,6 +207,7 @@ public class StateDiffDag {
               corruptNodes.add(new CorruptNode(entry.getKey(), e.getMessage()));
               return;
             }
+            decodedRoots.add(entry.getKey());
             if (!record.snapshot()) {
               parentRoots.put(entry.getKey(), record.parentNodeRoot());
             }
@@ -307,7 +315,31 @@ public class StateDiffDag {
         anchorRoot,
         anchorChainLength,
         anchorReconstructionMillis,
-        anchorReconstructionError);
+        anchorReconstructionError,
+        retentionSeeds
+            .apply(decodedRoots)
+            .map(seeds -> findUnretainedNodes(seeds, decodedRoots, parentRoots)));
+  }
+
+  /**
+   * The nodes of {@code decodedRoots} outside the reconstruction chains of {@code seeds}, sorted. A
+   * chain ends at a snapshot, or at a missing or undecodable parent, which verify reports on its
+   * own; seeds without a decodable node are ignored.
+   */
+  private static List<Bytes32> findUnretainedNodes(
+      final Set<Bytes32> seeds,
+      final Set<Bytes32> decodedRoots,
+      final Map<Bytes32, Bytes32> parentRoots) {
+    final Set<Bytes32> retained = new HashSet<>();
+    for (final Bytes32 seed : seeds) {
+      // Stops at a node already retained, whose chain is then retained too, so a cycle ends; a
+      // snapshot has no parent root
+      Bytes32 current = seed;
+      while (current != null && decodedRoots.contains(current) && retained.add(current)) {
+        current = parentRoots.get(current);
+      }
+    }
+    return decodedRoots.stream().filter(root -> !retained.contains(root)).sorted().toList();
   }
 
   /**

@@ -98,7 +98,11 @@ teku debug-tools rocksdb usage --network=mainnet --data-path=<dir> --filter=STAT
 `verify-state-diffs` recounts supernode references, checks that every referenced
 supernode's content hashes to its key (reconstruction trusts it to), checks
 every node's parent, reconstructs the finalized anchor and exits 1 on any
-problem. `rocksdb usage`
+problem. It also warns, without counting it as a problem, about stored nodes
+that nothing retains: outside the reconstruction chains of the finalized
+anchor, of the hot nodes and, on an archive database, of the window's nodes
+(as after switching an archive database to prune mode). An archive database
+without a recorded window start is not checked for these. `rocksdb usage`
 prints RocksDB keys, total, SST, blob and estimated live bytes per column family;
 `--filter` keeps the columns whose name contains it, ignoring case.
 

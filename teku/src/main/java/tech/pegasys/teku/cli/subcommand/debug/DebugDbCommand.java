@@ -19,6 +19,7 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.HashSet;
 import java.util.Iterator;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -81,6 +82,7 @@ import tech.pegasys.teku.storage.store.UpdatableStore;
     footerHeading = "%n",
     footer = "Teku is licensed under the Apache License 2.0")
 public class DebugDbCommand implements Runnable {
+
   @Override
   public void run() {
     CommandLine.usage(this, System.out);
@@ -405,7 +407,8 @@ public class DebugDbCommand implements Runnable {
       description =
           "Verify the state diff storage: recount supernode references, check that supernode"
               + " content hashes to its key, check parent pointers and reconstruct the finalized"
-              + " state. Exits with 1 when a problem is found.",
+              + " state. Exits with 1 when a problem is found. Also warns about stored nodes that"
+              + " nothing retains, which is not counted as a problem.",
       mixinStandardHelpOptions = true,
       showDefaultValues = true,
       abbreviateSynopsis = true,
@@ -477,6 +480,16 @@ public class DebugDbCommand implements Runnable {
           report.anchorReconstructionMillis(),
           report.anchorReconstructionError().orElse("unknown error"));
     }
+    System.out.printf(
+        "Unretained nodes (warning):  %s%n",
+        report
+            .unretainedNodes()
+            .map(nodes -> String.valueOf(nodes.size()))
+            .orElse("not checked (archive database without a recorded window start)"));
+    report.unretainedNodes().stream()
+        .flatMap(List::stream)
+        .limit(10)
+        .forEach(root -> System.out.printf("  %s%n", root));
     System.out.println(report.hasProblems() ? "Problems found." : "No problems found.");
   }
 

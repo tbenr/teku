@@ -704,6 +704,8 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
         .map(BeaconState::hashTreeRoot)
         .contains(gapCheckpointBlock.getState().hashTreeRoot());
     assertThat(database.getLatestAvailableFinalizedState(epoch256StartSlot.minus(ONE))).isEmpty();
+    // Midway through the drain, every stored node is still retained by the window
+    assertStateDiffsVerify();
 
     // The next finalization drains the rest
     justifyAndFinalizeEpoch(
@@ -774,17 +776,33 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
   public void stateDiffs_archiveSwitchedToPruneDropsWindowStart(final DatabaseContext context)
       throws IOException {
     final SignedBlockAndState archiveAnchor = finalizeArchiveAtEpoch36(context);
+    // The archive's finalized nodes that prune retention never visits (decisions log entry 88)
+    final Set<Bytes32> expectedStranded = new HashSet<>(checkpointRoots(1, 15));
+    expectedStranded.addAll(checkpointRoots(17, 31));
+    final List<Bytes32> sortedStranded = expectedStranded.stream().sorted().toList();
 
     restartStorage(StateStorageMode.PRUNE);
     // The window start stays until the next finalization, but prune mode does not read it
     assertThat(dao().getStateDiffWindowStart()).contains(ZERO);
     assertThat(database.getLatestAvailableFinalizedState(archiveAnchor.getSlot())).isEmpty();
+    // Verify already applies prune mode's retention, although the start is still recorded: the
+    // archive's nodes outside the chains of the anchor and of the hot nodes are reported
+    assertThat(assertStateDiffsHaveNoProblems().unretainedNodes()).contains(sortedStranded);
     final SignedBlockAndState pruneAnchor = chainBuilder.getLatestBlockAndStateAtEpochBoundary(38);
     justifyAndFinalizeEpoch(UInt64.valueOf(38), pruneAnchor);
 
     assertThat(dao().getStateDiffWindowStart()).isEmpty();
     assertThat(database.getHotState(pruneAnchor.getRoot())).contains(pruneAnchor.getState());
-    assertStateDiffsVerify();
+    // The archive's finalized nodes outside the anchor's chain and the hot nodes' chains are
+    // stranded (decisions log entry 88): verify warns about exactly those
+    final Set<Bytes32> retained =
+        new HashSet<>(stateDiffReconstructionChain(pruneAnchor.getRoot()));
+    checkpointRoots(39, MODE_SWITCH_HEAD_EPOCH)
+        .forEach(hotRoot -> retained.addAll(stateDiffReconstructionChain(hotRoot)));
+    final Set<Bytes32> stranded = new HashSet<>(storedStateDiffNodeRoots());
+    stranded.removeAll(retained);
+    assertThat(stranded).isEqualTo(expectedStranded);
+    assertThat(assertStateDiffsHaveNoProblems().unretainedNodes()).contains(sortedStranded);
     // Back in archive mode, history starts again at the anchor before the next finalization
     restartStorage(StateStorageMode.ARCHIVE);
     justifyAndFinalizeEpoch(
@@ -793,14 +811,16 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
     assertFinalizedStatesServedFromDag(
         spec.computeStartSlotAtEpoch(UInt64.valueOf(38)),
         chainBuilder.getLatestBlockAndStateAtEpochBoundary(39).getSlot());
-    assertStateDiffsVerify();
+    // Below the new window start and outside the chain of its oldest node, they stay stranded
+    assertThat(assertStateDiffsHaveNoProblems().unretainedNodes()).contains(sortedStranded);
   }
 
   @Disabled(
       "Production gap: switching an archive database to prune mode never deletes the finalized"
           + " nodes outside the previous anchor's chain, so they and their supernodes stay on disk"
           + " forever (41 nodes kept here instead of 11, still 41 after later finalizations and a"
-          + " restart), and verify-state-diffs does not report them. Enable once fixed.")
+          + " restart); verify-state-diffs reports them only as a warning (decisions log entries"
+          + " 88 and 96). Enable once fixed.")
   @TestTemplate
   public void stateDiffs_archiveSwitchedToPruneKeepsOnlyAnchorChainAndHotNodes(
       final DatabaseContext context) throws IOException {
@@ -856,6 +876,8 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
     // Until the next finalization there is no window start: an epoch is served only from the node
     // of its own checkpoint block, which prune mode kept only on the anchor's chain
     assertThat(dao().getStateDiffWindowStart()).isEmpty();
+    // Which nodes the archive keeps is decided at that finalization: verify does not check it
+    assertThat(assertStateDiffsHaveNoProblems().unretainedNodes()).isEmpty();
     assertThat(database.getLatestAvailableFinalizedState(pruneAnchor.getSlot()))
         .contains(pruneAnchor.getState());
     final SignedBlockAndState epoch16CheckpointBlock =
@@ -983,6 +1005,193 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
     assertThat(database.getLatestAvailableFinalizedState(windowStartSlot.minus(ONE))).isEmpty();
   }
 
+  @TestTemplate
+  public void stateDiffs_archiveWindowAfterTwoSkippedNodesRetainsOldestNodeBelowThem(
+      final DatabaseContext context) throws IOException {
+    // A window of three epochs, no state cache: a checkpoint block state is available only within
+    // its own transaction
+    createStorageSystem(
+        context,
+        StateStorageMode.ARCHIVE,
+        StoreConfig.builder().stateCacheSize(0).epochStateCacheSize(0).build(),
+        false,
+        3L * spec.getSlotsPerEpoch(ZERO));
+    initGenesis();
+    // The first slots of epochs 5 and 6 are empty: their checkpoint blocks are the blocks at slots
+    // 39 and 47, whose nodes are both skipped
+    chainBuilder.generateBlocksUpToSlot(39);
+    chainBuilder.generateBlockAtSlot(41);
+    chainBuilder.generateBlocksUpToSlot(47);
+    chainBuilder.generateBlockAtSlot(49);
+    chainBuilder.generateBlocksUpToSlot(80);
+    final SignedBlockAndState epoch4CheckpointBlock =
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(4);
+    final SignedBlockAndState epoch5CheckpointBlock =
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(5);
+    final SignedBlockAndState epoch6CheckpointBlock =
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(6);
+    assertThat(epoch5CheckpointBlock.getSlot()).isEqualTo(UInt64.valueOf(39));
+    assertThat(epoch6CheckpointBlock.getSlot()).isEqualTo(UInt64.valueOf(47));
+    addBlocks(chainBuilder.streamBlocksAndStates(1, 39).toList());
+    addBlocks(chainBuilder.streamBlocksAndStates(41, 47).toList());
+    addBlocks(chainBuilder.streamBlocksAndStates(49, 80).toList());
+    assertThat(dao().getStateDiffNode(epoch5CheckpointBlock.getRoot())).isEmpty();
+    assertThat(dao().getStateDiffNode(epoch6CheckpointBlock.getRoot())).isEmpty();
+
+    justifyAndFinalizeEpoch(
+        UInt64.valueOf(9), chainBuilder.getLatestBlockAndStateAtEpochBoundary(9));
+
+    // The window starts at epoch 6, two skipped nodes above its oldest retained node, epoch 4's:
+    // retention keeps that node and verify finds it the same way
+    assertThat(dao().getStateDiffWindowStart()).contains(UInt64.valueOf(6));
+    assertThat(storedStateDiffNodeRoots()).contains(epoch4CheckpointBlock.getRoot());
+    assertStateDiffsVerify();
+    assertFinalizedStatesServedFromDag(
+        spec.computeStartSlotAtEpoch(UInt64.valueOf(7)),
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(9).getSlot());
+
+    // When the window moves on, the new oldest node, epoch 7's, diffs against epoch 4's across the
+    // skipped epochs, so that node stays on the retained chain
+    final SignedBlockAndState epoch7CheckpointBlock =
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(7);
+    justifyAndFinalizeEpoch(
+        UInt64.valueOf(10), chainBuilder.getLatestBlockAndStateAtEpochBoundary(10));
+    assertThat(dao().getStateDiffWindowStart()).contains(UInt64.valueOf(7));
+    assertThat(stateDiffNode(epoch7CheckpointBlock.getRoot()).parentNodeRoot())
+        .isEqualTo(epoch4CheckpointBlock.getRoot());
+    assertThat(storedStateDiffNodeRoots()).contains(epoch4CheckpointBlock.getRoot());
+    assertStateDiffsVerify();
+  }
+
+  @TestTemplate
+  public void stateDiffs_pruneDeletesNodeOfCanonicalBlockLeftByForkChild(
+      final DatabaseContext context) throws IOException {
+    initialize(context, StateStorageMode.PRUNE);
+    final SignedBlockAndState forkParent = importChainWithForkChildCrossingEpoch();
+
+    justifyAndFinalizeEpoch(
+        UInt64.valueOf(9), chainBuilder.getLatestBlockAndStateAtEpochBoundary(9));
+
+    // The node is among the newly finalized roots, so prune retention deletes it
+    assertThat(dao().getStateDiffNode(forkParent.getRoot())).isEmpty();
+    assertStateDiffsVerify();
+  }
+
+  @TestTemplate
+  public void stateDiffs_archiveWindowReportsNodeOfCanonicalBlockLeftByForkChild(
+      final DatabaseContext context) throws IOException {
+    createStorageSystem(
+        context,
+        StateStorageMode.ARCHIVE,
+        StoreConfig.builder().stateCacheSize(32).build(),
+        false,
+        3L * spec.getSlotsPerEpoch(ZERO));
+    initGenesis();
+    final SignedBlockAndState forkParent = importChainWithForkChildCrossingEpoch();
+    // Above the window start, the node of a finalized block is retained
+    justifyAndFinalizeEpoch(
+        UInt64.valueOf(5), chainBuilder.getLatestBlockAndStateAtEpochBoundary(5));
+    assertThat(dao().getStateDiffWindowStart()).contains(UInt64.valueOf(2));
+    assertStateDiffsVerify();
+
+    justifyAndFinalizeEpoch(
+        UInt64.valueOf(9), chainBuilder.getLatestBlockAndStateAtEpochBoundary(9));
+
+    // Once the window passes it, the node is no checkpoint block's, so the window's retention never
+    // deletes it (decisions log entry 96), and verify reports exactly it
+    assertThat(dao().getStateDiffWindowStart()).contains(UInt64.valueOf(6));
+    assertThat(dao().getStateDiffNode(forkParent.getRoot())).isPresent();
+    assertThat(assertStateDiffsHaveNoProblems().unretainedNodes())
+        .contains(List.of(forkParent.getRoot()));
+    assertFinalizedStatesServedFromDag(
+        spec.computeStartSlotAtEpoch(UInt64.valueOf(6)),
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(9).getSlot());
+  }
+
+  @TestTemplate
+  public void stateDiffs_archiveFromStateOnlyCheckpointAnchorRetainsAnchorNode(
+      final DatabaseContext context) throws IOException {
+    initializeFromStateOnlyAnchorAtEpoch10(context, StateStorageMode.ARCHIVE);
+    final SignedBlockAndState anchor14 = chainBuilder.getLatestBlockAndStateAtEpochBoundary(14);
+    justifyAndFinalizeEpoch(UInt64.valueOf(14), anchor14);
+
+    assertThat(dao().getStateDiffWindowStart()).contains(UInt64.valueOf(10));
+    assertFinalizedStatesServedFromDag(
+        spec.computeStartSlotAtEpoch(UInt64.valueOf(11)), anchor14.getSlot());
+    assertStateDiffsVerify();
+    restartStorage();
+    assertStateDiffsVerify();
+  }
+
+  @TestTemplate
+  public void stateDiffs_pruneFromStateOnlyCheckpointAnchorRetainsAnchorNode(
+      final DatabaseContext context) throws IOException {
+    initializeFromStateOnlyAnchorAtEpoch10(context, StateStorageMode.PRUNE);
+    final SignedBlockAndState anchor14 = chainBuilder.getLatestBlockAndStateAtEpochBoundary(14);
+    justifyAndFinalizeEpoch(UInt64.valueOf(14), anchor14);
+
+    assertThat(database.getHotState(anchor14.getRoot())).contains(anchor14.getState());
+    assertStateDiffsVerify();
+  }
+
+  /**
+   * Starts the database from the state of the block at the start slot of epoch 10 without its
+   * block, as a checkpoint sync from a state only does (decisions log entry 89), imports the blocks
+   * after it up to the start of epoch 16, and checks the anchor node is retained: its block is in
+   * no block index, so only the finalized checkpoint names it.
+   */
+  private void initializeFromStateOnlyAnchorAtEpoch10(
+      final DatabaseContext context, final StateStorageMode storageMode) throws IOException {
+    createStorageSystem(
+        context, storageMode, StoreConfig.builder().stateCacheSize(32).build(), false);
+    final UInt64 anchorEpoch = UInt64.valueOf(10);
+    final UInt64 anchorSlot = spec.computeStartSlotAtEpoch(anchorEpoch);
+    chainBuilder.generateBlocksUpToSlot(spec.computeStartSlotAtEpoch(UInt64.valueOf(16)));
+    final SignedBlockAndState anchorBlock = chainBuilder.getBlockAndStateAtSlot(anchorSlot);
+    recentChainData.initializeFromAnchorPoint(
+        AnchorPoint.create(
+            spec,
+            new Checkpoint(anchorEpoch, anchorBlock.getRoot()),
+            anchorBlock.getState(),
+            Optional.empty()),
+        ZERO);
+    assertThat(database.getSlotForFinalizedBlockRoot(anchorBlock.getRoot())).isEmpty();
+    assertThat(stateDiffNode(anchorBlock.getRoot()).snapshot()).isTrue();
+    assertStateDiffsVerify();
+    addBlocks(chainBuilder.streamBlocksAndStates(anchorSlot.increment()).toList());
+    assertStateDiffsVerify();
+  }
+
+  /**
+   * Imports a chain up to the start of epoch 12 whose canonical block at slot 30 also has a child
+   * on a fork at slot 33, in epoch 4: the store writes a node for the block at slot 30 serving
+   * epoch 4, although the canonical checkpoint block of epoch 4 is the block at slot 31.
+   *
+   * @return the canonical block at slot 30
+   */
+  private SignedBlockAndState importChainWithForkChildCrossingEpoch() {
+    chainBuilder.generateBlocksUpToSlot(30);
+    final ChainBuilder fork = chainBuilder.fork();
+    final SignedBlockAndState forkChild = fork.generateBlockAtSlot(33);
+    chainBuilder.generateBlockAtSlot(31);
+    chainBuilder.generateBlockAtSlot(34);
+    chainBuilder.generateBlocksUpToSlot(spec.computeStartSlotAtEpoch(UInt64.valueOf(12)));
+    final SignedBlockAndState forkParent = chainBuilder.getBlockAndStateAtSlot(30);
+    final SignedBlockAndState epoch4CheckpointBlock =
+        chainBuilder.getLatestBlockAndStateAtEpochBoundary(4);
+    assertThat(epoch4CheckpointBlock.getSlot()).isEqualTo(UInt64.valueOf(31));
+    // The fork child is imported in the transaction of its parent, so the parent's state is the
+    // transaction's own rather than one the store's state cache may have dropped
+    final List<SignedBlockAndState> blocksUpToForkChild =
+        new ArrayList<>(chainBuilder.streamBlocksAndStates(1, 30).toList());
+    blocksUpToForkChild.add(forkChild);
+    addBlocks(blocksUpToForkChild);
+    addBlocks(chainBuilder.streamBlocksAndStates(31).toList());
+    assertThat(dao().getStateDiffNode(forkParent.getRoot())).isPresent();
+    assertThat(dao().getStateDiffNode(epoch4CheckpointBlock.getRoot())).isPresent();
+    return forkParent;
+  }
+
   private void restartStorage(final StateStorageMode storageMode) {
     this.storageMode = storageMode;
     restartStorage();
@@ -1053,9 +1262,20 @@ public class StateDiffDatabaseTest extends AbstractDatabaseTest {
 
   /**
    * Checks the stored DAG with {@link Database#verifyStateDiffs()}: supernode reference counts,
-   * supernode content, parent pointers and the reconstruction of the finalized anchor.
+   * supernode content, parent pointers, the reconstruction of the finalized anchor, and that every
+   * stored node is retained.
    */
   private StateDiffVerificationReport assertStateDiffsVerify() {
+    final StateDiffVerificationReport report = assertStateDiffsHaveNoProblems();
+    assertThat(report.unretainedNodes()).describedAs("%s", report).contains(List.of());
+    return report;
+  }
+
+  /**
+   * Checks the stored DAG as {@link #assertStateDiffsVerify()} does, except for the retention of
+   * the stored nodes, which is only a warning of the report.
+   */
+  private StateDiffVerificationReport assertStateDiffsHaveNoProblems() {
     final StateDiffVerificationReport report = database.verifyStateDiffs();
     assertThat(report.hasProblems()).describedAs("%s", report).isFalse();
     return report;
