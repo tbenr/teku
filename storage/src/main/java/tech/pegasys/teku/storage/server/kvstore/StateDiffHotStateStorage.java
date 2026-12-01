@@ -22,9 +22,11 @@ import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
+import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
 import org.apache.tuweni.bytes.Bytes;
@@ -38,7 +40,9 @@ import tech.pegasys.teku.storage.api.HotState;
 import tech.pegasys.teku.storage.api.HotStateNodeInfo;
 import tech.pegasys.teku.storage.api.StorageUpdate;
 import tech.pegasys.teku.storage.server.DatabaseStorageException;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
+import tech.pegasys.teku.storage.server.StateStorageMode;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdater;
@@ -55,6 +59,10 @@ import tech.pegasys.teku.storage.server.kvstore.dataaccess.statediff.StateDiffVe
  * window start on is kept and served, either all of them since the switch (no retention window) or
  * those of the last {@code retainedSlots} slots before the finalized checkpoint plus the
  * reconstruction chain of the oldest one (decision 43).
+ *
+ * <p>Only an archive database has a window start. One that has it is refused in prune and minimal
+ * mode ({@link #checkStorageMode}), whose retention would never delete those finalized nodes:
+ * {@link #pruneNodes} deletes them, offline, and removes the start (decisions log entry 98).
  */
 class StateDiffHotStateStorage implements HotStateStorage {
   private static final Logger LOG = LogManager.getLogger();
@@ -246,6 +254,27 @@ class StateDiffHotStateStorage implements HotStateStorage {
   }
 
   /**
+   * Rejects prune and minimal mode for a database whose state diff storage holds the finalized
+   * states kept in archive mode, recorded by the window start {@code windowStart}: their retention
+   * keeps the finalized anchor's chain and would never delete them.
+   *
+   * @throws DatabaseStorageException unrecoverable, naming the way out
+   */
+  static void checkStorageMode(
+      final StateStorageMode storageMode, final Optional<UInt64> windowStart) {
+    if (!storageMode.storesFinalizedStates() && windowStart.isPresent()) {
+      throw DatabaseStorageException.unrecoverable(
+          "State diff storage holds finalized states kept in archive mode (from epoch "
+              + windowStart.get()
+              + "), which "
+              + storageMode
+              + " mode does not keep. Stop the node and run `teku debug-tools db prune-state-diffs"
+              + " --data-path=<data path> --network=<network>` to delete them, then start again;"
+              + " or keep running with --data-storage-mode=archive.");
+    }
+  }
+
+  /**
    * Writes the state diff mode marker and {@code anchor} as a snapshot node; on an archive
    * database, the finalized history served from the DAG starts at the anchor's epoch.
    */
@@ -331,20 +360,16 @@ class StateDiffHotStateStorage implements HotStateStorage {
    *
    * <p>An archive database without a recorded window start (switched to archive mode, or to state
    * diff storage before windows existed) kept no finalized node before the previous anchor's chain:
-   * its history is recorded to start at the previous anchor, and nothing is deleted this time. A
-   * prune database drops a window start left from archive mode.
+   * its history is recorded to start at the previous anchor, and nothing is deleted this time.
    */
   private FinalizedRetention finalizedRetention(
       final StateDiffDagTransaction transaction,
       final Optional<Checkpoint> previousAnchor,
       final UInt64 anchorEpoch) {
-    final Optional<UInt64> recordedStart = dao.getStateDiffWindowStart();
     if (!storesFinalizedStates) {
-      if (recordedStart.isPresent()) {
-        transaction.clearWindowStart();
-      }
       return FinalizedRetention.anchorChain();
     }
+    final Optional<UInt64> recordedStart = dao.getStateDiffWindowStart();
     if (recordedStart.isEmpty()) {
       final UInt64 start = previousAnchor.map(Checkpoint::getEpoch).orElse(anchorEpoch);
       LOG.info(
@@ -557,9 +582,93 @@ class StateDiffHotStateStorage implements HotStateStorage {
               windowStart.get(), UInt64.ZERO, root -> Optional.of(root).filter(nodeRoots::contains))
           .ifPresent(seeds::add);
     }
-    dao.getFinalizedCheckpoint().map(Checkpoint::getRoot).ifPresent(seeds::add);
-    nodeRoots.stream().filter(root -> dao.getHotBlockAsSsz(root).isPresent()).forEach(seeds::add);
+    seeds.addAll(anchorAndHotBlockRoots());
     return Optional.of(seeds);
+  }
+
+  /**
+   * The roots whose nodes every mode keeps, and whose reconstruction chains are all that prune and
+   * minimal mode keep: the finalized checkpoint's, named by the checkpoint since its block may be
+   * absent, and the hot blocks'. Most hot blocks have no node.
+   */
+  private Set<Bytes32> anchorAndHotBlockRoots() {
+    final Set<Bytes32> roots = new HashSet<>();
+    dao.getFinalizedCheckpoint().map(Checkpoint::getRoot).ifPresent(roots::add);
+    try (final Stream<Map.Entry<Bytes, Bytes>> hotBlocks = dao.streamHotBlocksAsSsz()) {
+      hotBlocks.map(hotBlock -> Bytes32.wrap(hotBlock.getKey())).forEach(roots::add);
+    }
+    return roots;
+  }
+
+  /**
+   * {@inheritDoc}
+   *
+   * <p>The window start is first moved to the finalized checkpoint's epoch, whose node is kept: an
+   * archive database opened after an interrupted run serves no epoch whose nodes may be gone, and
+   * prune and minimal mode stay refused until a later run has deleted the rest and removed the
+   * start.
+   *
+   * @throws DatabaseStorageException unrecoverable, when the chain of a node to keep cannot be
+   *     loaded; nothing is deleted in that case
+   */
+  @Override
+  public StateDiffPruneReport pruneNodes(
+      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
+    final Checkpoint anchor =
+        dao.getFinalizedCheckpoint()
+            .orElseThrow(() -> new IllegalStateException("No finalized checkpoint"));
+    final Set<Bytes32> retainedRoots = rootsToKeep(anchor);
+    final Optional<UInt64> windowStart = dao.getStateDiffWindowStart();
+    if (windowStart.filter(start -> !start.equals(anchor.getEpoch())).isPresent()) {
+      updateWindowStart(hotUpdaters, transaction -> transaction.setWindowStart(anchor.getEpoch()));
+    }
+    final StateDiffPruneReport report =
+        dag.deleteNodesExcept(dao, hotUpdaters, retainedRoots, progress);
+    if (windowStart.isPresent()) {
+      updateWindowStart(hotUpdaters, StateDiffDagTransaction::clearWindowStart);
+    }
+    return report;
+  }
+
+  /**
+   * The roots of the nodes {@link #pruneNodes} keeps: the reconstruction chains of the anchor's
+   * node and of the hot nodes.
+   *
+   * @throws DatabaseStorageException unrecoverable, when a chain cannot be loaded or the anchor has
+   *     no node, since without its chain every finalized node would be deleted
+   */
+  private Set<Bytes32> rootsToKeep(final Checkpoint anchor) {
+    final Set<Bytes32> retainedRoots;
+    try {
+      retainedRoots = dag.chainRoots(dao, anchorAndHotBlockRoots());
+    } catch (final StateDiffVerificationException e) {
+      throw cannotTellNodesToKeep(e.getMessage(), e);
+    }
+    if (!retainedRoots.contains(anchor.getRoot())) {
+      throw cannotTellNodesToKeep(
+          "No state diff node for the finalized checkpoint root " + anchor.getRoot(), null);
+    }
+    return retainedRoots;
+  }
+
+  private static DatabaseStorageException cannotTellNodesToKeep(
+      final String reason, final Throwable cause) {
+    return DatabaseStorageException.unrecoverable(
+        "Cannot tell the state diff nodes to keep: "
+            + reason
+            + ". Nothing was deleted. Run `teku debug-tools db verify-state-diffs"
+            + " --data-path=<data path>` to inspect.",
+        cause);
+  }
+
+  private void updateWindowStart(
+      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffDagTransaction> change) {
+    try (final HotUpdater updater = hotUpdaters.get()) {
+      final StateDiffDagTransaction transaction = dag.begin(dao, updater);
+      change.accept(transaction);
+      transaction.commit();
+      updater.commit();
+    }
   }
 
   private record ReconstructedAnchor(Bytes32 blockRoot, BeaconState state) {}

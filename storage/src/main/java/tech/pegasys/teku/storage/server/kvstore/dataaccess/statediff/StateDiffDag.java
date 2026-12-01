@@ -19,14 +19,17 @@ import java.util.Collection;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.Iterator;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
+import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
@@ -46,6 +49,7 @@ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
 import tech.pegasys.teku.spec.Spec;
 import tech.pegasys.teku.spec.datastructures.state.Checkpoint;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.BeaconState;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport.CorruptNode;
 import tech.pegasys.teku.storage.server.kvstore.ColumnEntry;
@@ -69,6 +73,9 @@ public class StateDiffDag {
 
   /** Upper bound on any pointer walk, so a corrupted pointer cycle fails instead of looping. */
   static final int MAX_WALK_LENGTH = 1 << 16;
+
+  /** The number of nodes {@link #deleteNodesExcept} deletes in one transaction. */
+  static final int DELETION_BATCH_NODES = 64;
 
   /** The number of supernodes {@link #verify} loads in one batch to check their content. */
   private static final int VERIFY_SUPERNODE_BATCH_SIZE = 1024;
@@ -375,6 +382,89 @@ public class StateDiffDag {
     } catch (final IllegalArgumentException e) {
       return false;
     }
+  }
+
+  /**
+   * The roots of the nodes in the reconstruction chains of {@code seeds}: each seed's node, then
+   * each parent up to and including the snapshot. Seeds without a node are ignored.
+   *
+   * @throws StateDiffVerificationException when a node of a chain is missing or cannot be decoded
+   */
+  public Set<Bytes32> chainRoots(final KvStoreCombinedDao dao, final Collection<Bytes32> seeds) {
+    final NodeReader reader = new CommittedNodeReader(dao);
+    final Set<Bytes32> roots = new HashSet<>();
+    for (final Bytes32 seed : seeds) {
+      if (roots.contains(seed)) {
+        // On the chain of an earlier seed: its chain is collected already
+        continue;
+      }
+      Bytes32 root = seed;
+      Optional<StateDiffNodeRecord> node = reader.getNode(root);
+      // Stops at a node already collected, whose chain is then collected too, so a cycle ends
+      while (node.isPresent() && roots.add(root) && !node.get().snapshot()) {
+        final Bytes32 childRoot = root;
+        root = node.get().parentNodeRoot();
+        if (roots.contains(root)) {
+          break;
+        }
+        node = reader.getNode(root);
+        if (node.isEmpty()) {
+          throw new StateDiffVerificationException(
+              "Missing parent node "
+                  + root
+                  + " of node "
+                  + childRoot
+                  + " in the reconstruction chain of node "
+                  + seed);
+        }
+      }
+    }
+    return roots;
+  }
+
+  /**
+   * Deletes every stored node whose root is not in {@code retainedRoots}, releasing its supernode
+   * references, in one pass over the stored nodes: each record is read once, by the pass, and
+   * deleted from it. The deletions are committed in transactions of {@value #DELETION_BATCH_NODES}
+   * nodes, so an interrupted run has deleted whole nodes with their references and can be run
+   * again. Reads every node, so it is meant for offline use.
+   *
+   * @param hotUpdaters opens the transaction of each batch
+   * @param progress told the running totals after each batch
+   * @return the totals
+   */
+  public StateDiffPruneReport deleteNodesExcept(
+      final KvStoreCombinedDao dao,
+      final Supplier<KvStoreCombinedDao.HotUpdater> hotUpdaters,
+      final Set<Bytes32> retainedRoots,
+      final Consumer<StateDiffPruneReport> progress) {
+    long nodeCount = 0;
+    long deletedNodes = 0;
+    long deletedNodeBytes = 0;
+    try (final Stream<ColumnEntry<Bytes32, Bytes>> nodes = dao.streamStateDiffNodes()) {
+      final Iterator<ColumnEntry<Bytes32, Bytes>> iterator = nodes.iterator();
+      while (iterator.hasNext()) {
+        try (final KvStoreCombinedDao.HotUpdater updater = hotUpdaters.get()) {
+          final StateDiffDagTransaction transaction = begin(dao, updater);
+          int batchNodes = 0;
+          while (batchNodes < DELETION_BATCH_NODES && iterator.hasNext()) {
+            final ColumnEntry<Bytes32, Bytes> node = iterator.next();
+            nodeCount++;
+            if (retainedRoots.contains(node.getKey())) {
+              continue;
+            }
+            transaction.deleteNode(node.getKey(), node.getValue());
+            batchNodes++;
+            deletedNodes++;
+            deletedNodeBytes += node.getValue().size();
+          }
+          transaction.commit();
+          updater.commit();
+        }
+        progress.accept(new StateDiffPruneReport(nodeCount, deletedNodes, deletedNodeBytes));
+      }
+    }
+    return new StateDiffPruneReport(nodeCount, deletedNodes, deletedNodeBytes);
   }
 
   public StateDiffDagTransaction begin(

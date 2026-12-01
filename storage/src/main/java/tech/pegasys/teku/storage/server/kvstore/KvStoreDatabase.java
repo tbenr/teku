@@ -95,6 +95,7 @@ import tech.pegasys.teku.storage.archive.BlobSidecarsArchiver;
 import tech.pegasys.teku.storage.server.Database;
 import tech.pegasys.teku.storage.server.DatabaseStorageException;
 import tech.pegasys.teku.storage.server.StateDiffDagConfig;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.StateStorageMode;
 import tech.pegasys.teku.storage.server.kvstore.HotStateStorage.HotStateUpdate;
@@ -217,7 +218,8 @@ public class KvStoreDatabase implements Database {
    * requests it.
    *
    * @throws DatabaseStorageException unrecoverable, when the marker is one of another build, whose
-   *     state diff nodes this build cannot read
+   *     state diff nodes this build cannot read, or in prune or minimal mode while the state diff
+   *     storage holds finalized states kept in archive mode
    */
   private static HotStateStorage resolveHotStateStorage(
       final KvStoreCombinedDao dao,
@@ -228,6 +230,9 @@ public class KvStoreDatabase implements Database {
     final Optional<Bytes> marker = dao.getStateDiffMode();
     marker.ifPresent(StateDiffHotStateStorage::checkStateDiffMode);
     final boolean marked = marker.isPresent();
+    if (marked) {
+      StateDiffHotStateStorage.checkStorageMode(stateStorageMode, dao.getStateDiffWindowStart());
+    }
     if (!stateDiffDagConfig.enabled() && !marked) {
       return new LegacyHotStateStorage(dao, Optional.empty());
     }
@@ -262,19 +267,24 @@ public class KvStoreDatabase implements Database {
     final V4FinalizedStateSnapshotStorageLogic<SchemaFinalizedSnapshotStateAdapter>
         finalizedStateStorageLogic =
             new V4FinalizedStateSnapshotStorageLogic<>(stateStorageFrequency);
-    final V4HotKvStoreDao hotDao = new V4HotKvStoreDao(hotDb, schemaHot);
-    final KvStoreCombinedDaoAdapter dao =
-        new KvStoreCombinedDaoAdapter(
-            hotDao,
-            new V4FinalizedKvStoreDao(
-                metricsSystem, finalizedDb, schemaFinalized, finalizedStateStorageLogic));
-    return new KvStoreDatabase(
-        dao,
-        stateStorageMode,
-        storeNonCanonicalBlocks,
-        spec,
-        metricsSystem,
-        prunedSlotCompactionEnabled);
+    return closingOnFailure(
+        () -> {
+          final V4HotKvStoreDao hotDao = new V4HotKvStoreDao(hotDb, schemaHot);
+          final KvStoreCombinedDaoAdapter dao =
+              new KvStoreCombinedDaoAdapter(
+                  hotDao,
+                  new V4FinalizedKvStoreDao(
+                      metricsSystem, finalizedDb, schemaFinalized, finalizedStateStorageLogic));
+          return new KvStoreDatabase(
+              dao,
+              stateStorageMode,
+              storeNonCanonicalBlocks,
+              spec,
+              metricsSystem,
+              prunedSlotCompactionEnabled);
+        },
+        hotDb,
+        finalizedDb);
   }
 
   public static Database createWithStateSnapshots(
@@ -336,16 +346,38 @@ public class KvStoreDatabase implements Database {
       final StateDiffDagConfig stateDiffDagConfig,
       final MetricsSystem metricsSystem,
       final boolean prunedSlotCompactionEnabled) {
-    final CombinedKvStoreDao<S> dao =
-        new CombinedKvStoreDao<>(db, schema, finalizedStateStorageLogic, metricsSystem);
-    return new KvStoreDatabase(
-        dao,
-        stateStorageMode,
-        storeNonCanonicalBlocks,
-        spec,
-        stateDiffDagConfig,
-        metricsSystem,
-        prunedSlotCompactionEnabled);
+    return closingOnFailure(
+        () ->
+            new KvStoreDatabase(
+                new CombinedKvStoreDao<>(db, schema, finalizedStateStorageLogic, metricsSystem),
+                stateStorageMode,
+                storeNonCanonicalBlocks,
+                spec,
+                stateDiffDagConfig,
+                metricsSystem,
+                prunedSlotCompactionEnabled),
+        db);
+  }
+
+  /**
+   * Builds the database over the opened {@code accessors} with {@code constructor}, closing them
+   * when it throws, as when the database is refused at open: otherwise their handles stay open, and
+   * a RocksDB directory stays locked for the rest of the process.
+   */
+  private static KvStoreDatabase closingOnFailure(
+      final Supplier<KvStoreDatabase> constructor, final KvStoreAccessor... accessors) {
+    try {
+      return constructor.get();
+    } catch (final RuntimeException e) {
+      for (final KvStoreAccessor accessor : accessors) {
+        try {
+          accessor.close();
+        } catch (final Exception closeFailure) {
+          e.addSuppressed(closeFailure);
+        }
+      }
+      throw e;
+    }
   }
 
   @MustBeClosed
@@ -979,6 +1011,11 @@ public class KvStoreDatabase implements Database {
   @Override
   public StateDiffVerificationReport verifyStateDiffs() {
     return hotStateStorage.verify();
+  }
+
+  @Override
+  public StateDiffPruneReport pruneStateDiffs(final Consumer<StateDiffPruneReport> progress) {
+    return hotStateStorage.pruneNodes(this::hotUpdater, progress);
   }
 
   /** The state of the finalized checkpoint block. */

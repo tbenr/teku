@@ -14,12 +14,14 @@
 package tech.pegasys.teku.storage.server.kvstore;
 
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import org.apache.tuweni.bytes.Bytes32;
 import tech.pegasys.teku.infrastructure.unsigned.UInt64;
 import tech.pegasys.teku.spec.datastructures.state.Checkpoint;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.BeaconState;
 import tech.pegasys.teku.storage.api.StorageUpdate;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdater;
@@ -92,6 +94,18 @@ interface HotStateStorage {
    * @throws IllegalStateException when state diff storage is not active
    */
   StateDiffVerificationReport verify();
+
+  /**
+   * Deletes the state diff nodes that prune and minimal mode do not keep, those outside the chains
+   * of the finalized checkpoint's node and of the hot nodes, in transactions opened with {@code
+   * hotUpdaters}, then removes the window start. For offline use, on a database leaving archive
+   * mode; running it again finishes an interrupted run.
+   *
+   * @param progress told the running totals as nodes are deleted
+   * @throws IllegalStateException when state diff storage is not active
+   */
+  StateDiffPruneReport pruneNodes(
+      Supplier<HotUpdater> hotUpdaters, Consumer<StateDiffPruneReport> progress);
 
   /** The hot state changes of one storage update, written to its hot transaction. */
   interface HotStateUpdate {

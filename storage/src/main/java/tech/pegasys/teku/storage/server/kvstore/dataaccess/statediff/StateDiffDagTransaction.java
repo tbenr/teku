@@ -407,6 +407,15 @@ public class StateDiffDagTransaction {
   }
 
   /**
+   * Deletes the stored node of {@code blockRoot} as {@link #deleteNodes} does, given its record
+   * {@code encoded} as the caller has just read it, so it is not read again.
+   */
+  void deleteNode(final Bytes32 blockRoot, final Bytes encoded) {
+    nodes.putIfAbsent(blockRoot, Optional.of(encoded));
+    deleteNodes(List.of(blockRoot));
+  }
+
+  /**
    * Releases the supernode references of a stored node, unless it cannot be decoded.
    *
    * @return whether the references were released
@@ -472,7 +481,10 @@ public class StateDiffDagTransaction {
     windowStart = Optional.of(epoch);
   }
 
-  /** Removes the window start, which only an archive database has. */
+  /**
+   * Removes the window start, which only an archive database has: the offline prune of a database
+   * leaving archive mode removes it once it has deleted the finalized nodes kept in archive mode.
+   */
   public void clearWindowStart() {
     checkNotCommitted();
     updater.deleteStateDiffWindowStart();

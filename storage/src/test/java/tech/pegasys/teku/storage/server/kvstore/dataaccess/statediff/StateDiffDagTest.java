@@ -30,6 +30,7 @@ import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
+import java.util.stream.Stream;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
 import org.hyperledger.besu.plugin.services.metrics.Counter;
@@ -60,8 +61,10 @@ import tech.pegasys.teku.spec.generator.ChainBuilder;
 import tech.pegasys.teku.spec.logic.common.statetransition.exceptions.EpochProcessingException;
 import tech.pegasys.teku.spec.logic.common.statetransition.exceptions.SlotProcessingException;
 import tech.pegasys.teku.spec.util.DataStructureUtil;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport.CorruptNode;
+import tech.pegasys.teku.storage.server.kvstore.ColumnEntry;
 import tech.pegasys.teku.storage.server.kvstore.KvStoreAccessor;
 import tech.pegasys.teku.storage.server.kvstore.MockKvStoreInstance;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.CombinedKvStoreDao;
@@ -1270,6 +1273,103 @@ class StateDiffDagTest {
     assertStoredEpochs(union(Set.of(0), Set.of(16, 17, 18, 19, 21)));
     assertThat(dao.getStateDiffWindowStart()).contains(epoch(20));
     assertReconstructs(21);
+  }
+
+  @Test
+  void chainRootsAreTheChainsOfTheSeedsThatHaveANode() {
+    buildChain(40);
+    writeEpochs(0, 39);
+
+    // Node 39's chain runs through nodes 38..33, 32 and 16 to the snapshot; node 20's through
+    // 19..17 to node 16
+    assertThat(dag.chainRoots(dao, List.of(roots.get(39), dataStructureUtil.randomBytes32())))
+        .containsExactlyInAnyOrderElementsOf(dag.reconstructionChain(dao, roots.get(39)));
+    final Set<Bytes32> expected = new HashSet<>(dag.reconstructionChain(dao, roots.get(39)));
+    expected.addAll(dag.reconstructionChain(dao, roots.get(20)));
+    assertThat(dag.chainRoots(dao, List.of(roots.get(20), roots.get(39), roots.get(38))))
+        .isEqualTo(expected);
+  }
+
+  @Test
+  void chainRootsFailOnAMissingParent() {
+    buildChain(21);
+    writeEpochs(0, 20);
+    update(tx -> tx.deleteNodes(List.of(roots.get(16))));
+
+    assertThatThrownBy(() -> dag.chainRoots(dao, List.of(roots.get(20))))
+        .isInstanceOf(StateDiffVerificationException.class)
+        .hasMessageContaining("Missing parent node " + roots.get(16));
+  }
+
+  @Test
+  void deleteNodesExceptDeletesInBatchesAndCanBeRunAgain() {
+    final int nodeCount = StateDiffDag.DELETION_BATCH_NODES + 20;
+    buildChain(nodeCount);
+    writeEpochs(0, nodeCount - 1);
+    final Set<Bytes32> retained = dag.chainRoots(dao, List.of(roots.get(nodeCount - 1)));
+    final List<StateDiffPruneReport> progress = new ArrayList<>();
+
+    // Interrupted after the first transaction
+    assertThatThrownBy(
+            () ->
+                dag.deleteNodesExcept(
+                    dao,
+                    dao::hotUpdater,
+                    retained,
+                    report -> {
+                      progress.add(report);
+                      throw new IllegalStateException("interrupted");
+                    }))
+        .hasMessage("interrupted");
+    assertThat(progress).hasSize(1);
+    assertThat(progress.getFirst().deletedNodes()).isEqualTo(StateDiffDag.DELETION_BATCH_NODES);
+    assertThat(storedNodeCount()).isEqualTo(nodeCount - StateDiffDag.DELETION_BATCH_NODES);
+    // Whole nodes are gone, with their supernode references
+    final StateDiffVerificationReport interrupted = dag.verify(dao, NOT_CHECKED);
+    assertThat(interrupted.refCountMismatches()).isEmpty();
+    assertThat(interrupted.unreferencedSupernodes()).isEmpty();
+
+    final StateDiffPruneReport report =
+        dag.deleteNodesExcept(dao, dao::hotUpdater, retained, __ -> {});
+
+    assertThat(report.nodes()).isEqualTo(nodeCount - StateDiffDag.DELETION_BATCH_NODES);
+    assertThat(report.deletedNodes())
+        .isEqualTo(nodeCount - StateDiffDag.DELETION_BATCH_NODES - retained.size());
+    assertThat(report.deletedNodeBytes()).isPositive();
+    assertThat(storedNodeCount()).isEqualTo(retained.size());
+    assertReconstructs(nodeCount - 1);
+    assertDagConsistent();
+  }
+
+  @Test
+  void deleteNodesExceptReadsEachDeletedRecordOnlyThroughItsPass() {
+    final V6SchemaCombinedSnapshot schema = V6SchemaCombinedSnapshot.createV6(spec);
+    final KvStoreAccessor db =
+        spy(MockKvStoreInstance.createEmpty(schema.getAllColumns(), schema.getAllVariables()));
+    dao =
+        new CombinedKvStoreDao<>(
+            db, schema, new V4FinalizedStateSnapshotStorageLogic<>(1), new StubMetricsSystem());
+    // Past epoch 16, so the chain of the last node skips the fine nodes below it
+    buildChain(20);
+    writeEpochs(0, 19);
+    final Set<Bytes32> retained = dag.chainRoots(dao, List.of(roots.get(19)));
+    assertThat(retained).hasSizeLessThan(10);
+    clearInvocations(db);
+
+    final StateDiffPruneReport report =
+        dag.deleteNodesExcept(dao, dao::hotUpdater, retained, __ -> {});
+
+    // The pass streams every record once and releases references from the bytes it read: a node
+    // record is never read again by key, which on a large database would read it a second time
+    assertThat(report.deletedNodes()).isEqualTo(20 - retained.size()).isPositive();
+    assertThat(nodeRecordReads(db, schema)).isEmpty();
+    assertDagConsistent();
+  }
+
+  private long storedNodeCount() {
+    try (final Stream<ColumnEntry<Bytes32, Bytes>> nodes = dao.streamStateDiffNodes()) {
+      return nodes.count();
+    }
   }
 
   @Test

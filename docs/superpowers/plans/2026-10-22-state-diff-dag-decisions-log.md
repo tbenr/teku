@@ -1684,6 +1684,7 @@ checkpoint nodes went through the DAG.
       fix: drain through the window path (target start = the anchor epoch,
       clear the start once caught up), or reject the transition; test it
       across a restart with history spanning a snapshot boundary.
+      **Fixed by the drain of entry 97 (2026-12-01).**
     - **A read racing a window advance reports a verification failure (P2;
       ours low).** `CommittedNodeReader` reads each node and its supernodes in
       separate DAO calls, queries run on another runner than updates, and
@@ -2107,7 +2108,9 @@ branch is cut yet.
     printed but does not fail the command, because entry 88's "archive to
     prune" finding is unfixed and the command is a deploy gate on live boxes.
     **It should become a problem once entry 88 is fixed.** The fixes of
-    entries 88 and 89 stay parked (entry 87).
+    entries 88 and 89 stay parked (entry 87). **Entry 97 fixes entry 88's
+    archive-to-prune finding; the warning stays one, for the fork-child leak
+    below.**
 
     **What a retained node is, from the retention code.** The retained nodes
     are the reconstruction chains (parent pointers down to a snapshot) of
@@ -2200,3 +2203,194 @@ branch is cut yet.
     non-archive storage could not run. It is now a `checkState` on the flag
     that writes nothing; `KvStoreDatabaseTest` covers both sides. No test
     relied on the old branch.
+
+## Archive to prune drain (2026-12-01, on tip 94f5397703)
+
+97. **RULING (Enrico), then DERIVED. A state diff archive switched to prune mode deletes the finalized nodes archive mode kept, at most 256 epochs per finalization, through the window path; minimal mode is refused until that is done.**
+
+    **Ruling.** Enrico un-parked the second finding of entry 88 and decided:
+    archive to prune drains through the window path, archive to minimal is
+    refused. Asked afterwards, he decided that `data-storage-mode.txt` is
+    written only after the database opened. The rest is derived, including
+    the refinement from the review that a directory without the file gets it
+    before the open (below). The rest of entry 88 and all of entry 89 stay
+    parked under entry 87.
+
+    **Change.** In prune or minimal mode, `finalizedRetention` now reads a
+    recorded start `S` as a drain cursor (previous anchor epoch `a'`, new
+    anchor epoch `a`):
+    - no start: the anchor chain, as before;
+    - `S >= a'`, or no previous anchor: drained. INFO "State diff storage
+      holds no finalized state kept in archive mode any more", the start is
+      cleared, and the anchor chain is kept;
+    - `S < a'`: the window moves to `min(a, S + 256)`, with one INFO line per
+      step naming the new start and the target. The window is built by the
+      same helper as the archive's (`windowRetention`, the existing
+      `FinalizedRetention.window(newStart, findCheckpointNode(S, ZERO,
+      hasNode), checkpointRoots(S, newStart))`); the archive branch is
+      unchanged in behaviour and log. No retention logic changed in the DAG
+      package (`FinalizedChainMaintenance` and `FinalizedRetention` are as
+      they were; only the transaction's clear and its metric changed there,
+      below).
+    - Other places that read the start in any mode now: the gauge is
+      published on load (so a restart mid-drain shows it), and verify's
+      `retentionSeeds` apply the window seeds whenever a start is recorded.
+      `StateDiffDagTransaction.clearWindowStart` sets the gauge to NaN on
+      commit (it cannot be unregistered, and a stale value would read as a
+      drain stuck one epoch behind).
+    - `StateDiffHotStateStorage.checkStorageMode`, called from
+      `KvStoreDatabase.resolveHotStateStorage` on a marked database, refuses
+      minimal mode while a start is recorded: the drain reads the checkpoint
+      roots of its epochs from the finalized blocks, which minimal mode
+      prunes. The error names `--data-storage-mode=prune` and the INFO line
+      to wait for. Refused: archive to minimal, prune mid-drain to minimal,
+      caught up but not yet cleared (at most one finalization), and a state
+      diff archive that never finalized (one prune finalization clears it).
+      Databases without a start are unaffected.
+
+    **Why nothing needed is deleted.** The archive holds the window
+    invariant on entry (decisions 43, 51, 54): the stored finalized nodes are
+    the chain of `O(S)` (the walk `findCheckpointNode(S, ZERO, hasNode)`) and
+    the finalized checkpoint nodes above `S`. A drain step deletes the prefix
+    of that chain and the roots of `S..newStart` outside the chain of the
+    new oldest node, exactly as an archive window step; `newStart <= a`, so
+    the anchor and the hot nodes are window nodes whose chains below
+    `newStart` pass through it. The nodes finalized between the previous and
+    the new anchor stay until the cursor passes them: prune's anchor-chain
+    deletion does not run during the drain. At the last step (`newStart ==
+    a`) the anchor node exists and its block is already indexed (the
+    finalized update commits before the hot transaction), so the stored
+    finalized set becomes the anchor's chain with start `a`; the next
+    finalization clears the start and `anchorChain()` gets the inputs of a
+    database in prune mode from the start. A restart mid-drain needs no state:
+    the start and the deletions commit in one hot transaction. Reads in prune
+    mode never use the start.
+
+    **Cleared one finalization later, never in the same one.** The start that
+    catches up is recorded by `retainWindow`, which may decline to move it
+    (no node in range, or a chain that cannot be loaded); and a put and a
+    delete of one key in one batch are not ordered by every store (see
+    `replaceNodeWithSnapshot`). So the clear waits for the next finalization,
+    whose test `S >= a'` sees the committed start.
+
+    **Node-less advance.** When none of the roots of `S..newStart` has a node
+    and `newStart < a`, the start is set to `newStart` and nothing is
+    deleted. Without it the drain stalled for ever, reproduced by the
+    prototype: a gap of empty epochs whose only checkpoint block's node was
+    skipped kept the start at 256, the capped range never reaching a node.
+    `O(S)` stays reachable by the walk, which has no lowest epoch. The
+    archive keeps its own behaviour (start not moved).
+
+    **Edge cases settled by tests.** An unbounded archive (start 0), a
+    windowed one (start at its window), a backlog of more than 256 epochs, a
+    skipped node at the start (the walk finds `O` below it), a 256-epoch range
+    without any node, and a checkpoint-synced archive whose anchor block is in
+    no index (entry 89: no previous oldest node, nothing needed to delete,
+    the drain completes). Prune back to archive mid-drain: the archive
+    resumes at the drained start with the window invariant intact; an
+    unbounded archive keeps that start. Open question decided by default:
+    the slots finalized while in prune mode regenerate by slot but have no
+    state root index entry (accepted and documented; a test pins it).
+
+    **`data-storage-mode.txt`, a deliberate change to code shared with
+    master.** `VersionedDatabaseFactory.createDatabase` wrote the requested
+    mode before opening the database, so a refused minimal start left the
+    file saying MINIMAL, and later starts without `--data-storage-mode`
+    (and `debug-tools db` commands) were refused until the node ran once in
+    prune or archive mode. `saveStorageMode` now runs after the database
+    opened; `saveDatabaseVersion` stays where it was. Nothing between the
+    old and the new position reads the file: `StorageConfiguration` reads it
+    when the configuration is built, before `createDatabase`, and the
+    database takes the mode as a parameter. This also keeps any other failed
+    open from recording the new mode. The review found the other side: a
+    fresh node resolves its mode (minimal by default) with no file yet, and
+    if its first open failed, or the process died during it, the next start
+    without `--data-storage-mode` found a directory without the file and
+    took it for a prune one (`StorageConfiguration.determineStorageDefault`);
+    `BeaconDatabaseReset`, which deletes the file before `createDatabase`,
+    had the same exposure. So the mode is also written before the open, but
+    only when the directory has no mode file yet: a fresh node keeps its
+    requested mode, a recorded mode is replaced only after a successful
+    open.
+
+    **Accessors closed on a refused open, also a change to code shared with
+    master.** `KvStoreDatabase.createV4` and the private `create` behind
+    `createWithStateSnapshots` and `createWithStateTree` (every RocksDB and
+    LevelDB factory goes through one of them) now close the accessors they
+    were given when building the database throws, the close failure added as
+    suppressed. Before, a refused open (this entry's minimal refusal, or an
+    unknown state diff marker) left the RocksDB handle open and the
+    directory locked for the rest of the process. A node exits on a failed
+    open, which releases the handle anyway, so this matters to a process that
+    goes on: tests and tools that reopen the same directory. Not covered,
+    and left as they were: failures inside `RocksDbInstanceFactory.create`
+    after `TransactionDB.open` (for example in `registerMetrics`), and the
+    two-store factories (`RocksDbDatabaseFactory.createV4` and its LevelDB
+    equivalent), where a failure opening the second store leaves the first
+    open.
+
+    **Tests.** `StateDiffDatabaseTest`, each in the six state diff contexts,
+    `verify-state-diffs` clean with an empty unretained list after every
+    restart and finalization (counts on the minimal spec):
+    - `stateDiffs_archiveSwitchedToPruneKeepsOnlyAnchorChainAndHotNodes`, no
+      longer disabled: the first prune finalization (36 to 38) leaves 11 of
+      41 nodes (30 deleted), exactly the anchor's chain and the hot nodes;
+      the next clears the start, and after a restart the next keeps the
+      same set as a prune database.
+    - `stateDiffs_archiveSwitchedToPruneDropsWindowStartOnceDrained`
+      (replaces `...DropsWindowStart`, which pinned the leak): gauge 0, then
+      38, then NaN once cleared; back in archive mode, history starts at the
+      previous anchor.
+    - `stateDiffs_archiveSwitchedToPruneDrainsBacklogInBoundedSteps`: epochs 2
+      to 299 empty, finalized 321; start 256 and 27 of 29 nodes after the
+      first step, the gap snapshot kept; minimal refused, in every context
+      since the refused open closes the database; the gauge reads 256
+      after a restart; start 323 and 7 nodes, then cleared; minimal opens
+      after.
+    - `stateDiffs_pruneDrainSwitchedBackToArchiveServesFromTheDrainedStart`:
+      the archive serves from start 256 (the gap node), every epoch from 300
+      on, and the prune-mode anchor by slot; a block finalized in prune mode
+      regenerates by slot but has no state root index entry; the next archive
+      finalization deletes nothing.
+    - `stateDiffs_archiveWindowSwitchedToPruneDrainsFromItsWindowStart`: a
+      3-epoch window at start 15 drains in one step, 23 to 8 nodes.
+    - `stateDiffs_pruneDrainPassesEpochsWithoutNodes`: starts 256, 512 (the
+      node-less advance), 609, cleared; 15, 15, 5, 5 nodes. Fails without the
+      advance.
+    - `stateDiffs_archiveWindowKeepsItsStartOverEpochsWithoutNodes` (added
+      after the review): the same chain in an archive with a one-epoch
+      window keeps start 256 and deletes nothing over finalizations 606, 607
+      and 609, pinning that the advance is prune-only.
+    - `stateDiffs_archiveFromStateOnlyCheckpointAnchorSwitchedToPruneDrains`:
+      the drain step deletes nothing and completes; the next finalization
+      leaves the prune set.
+    Unit tests: `KvStoreDatabaseTest` (minimal refused with the flag on and
+    off, prune and archive open, minimal opens once the start is deleted and
+    on a database created in prune mode), `StateDiffDagTest` (the clear
+    removes the variable and the gauge reads NaN),
+    `VersionedDatabaseFactoryTest` (a refused minimal reopen of a state diff
+    archive leaves `data-storage-mode.txt` reading ARCHIVE, and the same
+    process then opens the directory in prune mode, which a leaked RocksDB
+    lock would refuse; a first open of a fresh directory that fails, on the
+    network file of another network and so before any store is opened,
+    leaves the requested mode recorded). `KvStoreDatabaseTest` also checks that a
+    refused open closed its store.
+
+    **Risks and limits.**
+    - Each drain finalization costs what an archive window step costs: up to
+      256 checkpoint block reads and the node reads of the deleted chain, in
+      the hot transaction.
+    - No anchor self-repair during the drain, as in archive mode (decision
+      55).
+    - A chain of the oldest node that cannot be loaded stalls the drain with
+      an ERROR per finalization; the old behaviour leaked silently.
+    - The node a fork child leaves for a canonical block outside any
+      checkpoint chain (entry 96's second leak) survives the drain, so
+      `unretainedNodes` stays a warning outside `hasProblems()`, as entry 96
+      requires until that leak is fixed too.
+    - The anchor snapshot of a checkpoint-synced archive whose anchor block
+      is not indexed can leak once no chain passes through it (entry 96's
+      limit; short-lived, since backfill indexes the anchor block).
+
+    **Not done.** No run on a real database or on mainnet: the numbers above
+    are from the minimal-spec tests only.

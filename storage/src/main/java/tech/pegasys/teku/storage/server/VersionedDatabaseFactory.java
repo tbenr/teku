@@ -113,7 +113,12 @@ public class VersionedDatabaseFactory implements DatabaseFactory {
     validateStateDiffSupport(dbVersion);
     createDirectories(dbVersion);
     saveDatabaseVersion(dbVersion);
-    saveStorageMode(stateStorageMode);
+    // A directory without a mode file gets the requested mode now, so a first open that fails
+    // leaves it recorded rather than read as prune at the next start. A recorded mode is replaced
+    // only once the database opened in the new one: a refused open leaves the previous mode
+    if (!dbStorageModeFile.exists()) {
+      saveStorageMode(stateStorageMode);
+    }
 
     Database database;
     switch (dbVersion) {
@@ -189,6 +194,7 @@ public class VersionedDatabaseFactory implements DatabaseFactory {
       }
       default -> throw new UnsupportedOperationException("Unhandled database version " + dbVersion);
     }
+    saveStorageMode(stateStorageMode);
     initDatabaseVersionMetrics(metricsSystem, dbVersion, stateStorageMode);
 
     return database;

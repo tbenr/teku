@@ -15,6 +15,7 @@ package tech.pegasys.teku.storage.server.kvstore;
 
 import java.util.Map;
 import java.util.Optional;
+import java.util.function.Consumer;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
@@ -24,6 +25,7 @@ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
 import tech.pegasys.teku.spec.datastructures.state.Checkpoint;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.BeaconState;
 import tech.pegasys.teku.storage.api.StorageUpdate;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
@@ -158,6 +160,12 @@ class LegacyHotStateStorage implements HotStateStorage {
 
   @Override
   public StateDiffVerificationReport verify() {
+    throw new IllegalStateException("State diff storage is not active");
+  }
+
+  @Override
+  public StateDiffPruneReport pruneNodes(
+      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
     throw new IllegalStateException("State diff storage is not active");
   }
 }

@@ -85,6 +85,30 @@ teku --network=mainnet --data-storage-mode=archive --Xdata-storage-state-diffs \
   checked although the frequency is otherwise ignored), and they cannot be
   combined with `--reconstruct-historic-states`.
 
+Changing the mode of a state diff database (decisions log 97):
+
+- Archive to prune: the finalized states kept in archive mode are deleted as a
+  window moving to the finalized checkpoint, at most 256 epochs per
+  finalization. Each step logs at INFO "Deleting the finalized states kept in
+  archive mode from state diff storage, 256 epochs at a time: those before
+  epoch X now, the rest once epoch A is reached", and `window_start_epoch`
+  shows the progress. The finalization after the start catches up logs "State
+  diff storage holds no finalized state kept in archive mode any more" and sets
+  the gauge to NaN; from then on the database is a prune database. The drain
+  resumes after a restart.
+- Minimal mode is refused at startup while archive mode's finalized states are
+  still stored (the drain reads the finalized blocks that minimal mode prunes),
+  with an error naming the way out. Archive to minimal therefore goes through
+  prune mode until the log line above, at least one finalization even for a
+  database that never finalized in archive mode. A refused start leaves
+  `data-storage-mode.txt` at the previous mode.
+- Prune back to archive in the middle of the drain: the archive serves history
+  from the drained start; an unbounded archive keeps that start, a windowed one
+  moves on from it. The slots finalized while in prune mode regenerate by slot
+  but have no state root index entry, as in prune mode.
+- Prune and minimal can switch either way, and prune to archive starts history
+  at the previous anchor at the first archive finalization.
+
 Offline tools (database must be stopped):
 
 ```bash
@@ -100,8 +124,9 @@ supernode's content hashes to its key (reconstruction trusts it to), checks
 every node's parent, reconstructs the finalized anchor and exits 1 on any
 problem. It also warns, without counting it as a problem, about stored nodes
 that nothing retains: outside the reconstruction chains of the finalized
-anchor, of the hot nodes and, on an archive database, of the window's nodes
-(as after switching an archive database to prune mode). An archive database
+anchor, of the hot nodes and, when a window start is recorded, of the window's
+nodes (an archive database, or a prune database still deleting the finalized
+states kept in archive mode, which is checked as a window). An archive database
 without a recorded window start is not checked for these. `rocksdb usage`
 prints RocksDB keys, total, SST, blob and estimated live bytes per column family;
 `--filter` keeps the columns whose name contains it, ignoring case.
@@ -115,7 +140,9 @@ raw delta bytes and `deltas_compressed` the delta section as stored, so their
 ratio is the delta compression ratio), `write_seconds`,
 `write_phase_seconds_total{phase}`, `reconstruct_seconds`,
 `reconstruct_chain_length`, `base_cache_total{result}`,
-`verification_failures_total`, `window_start_epoch` (archive only); plus
+`verification_failures_total`, `window_start_epoch` (the archive's window
+start, or the progress of a prune database deleting archive mode's finalized
+states, NaN once that is done); plus
 `storage_store_state_diff_nodes_skipped_total`.
 
 ## Measured so far
@@ -167,6 +194,17 @@ Since then, on mainnet:
 
 - No downgrade, and an archive database serves no history from before the
   switch (see How to run it).
+- Switching an archive database to prune mode deletes every finalized node a
+  prune database would not hold, except: the node a fork child leaves for a
+  canonical block outside any checkpoint chain (decisions log 96); the anchor
+  snapshot of a checkpoint-synced archive whose anchor block is not indexed,
+  once no chain passes through it (short-lived, backfill indexes that block);
+  and the unreadable part of a broken chain, which is left on disk.
+  `verify-state-diffs` lists the first two as unretained. A chain of the
+  oldest node that cannot be loaded stalls the drain with an ERROR per
+  finalization, and the anchor is not self-repaired while it drains. Each step
+  costs what an archive window step costs, up to 256 node reads in the
+  finalization (decisions log 97).
 - Archive databases use the prune levels: an old epoch costs a snapshot plus
   up to 21 diffs, and a snapshot of about 20 MB is written every 256 epochs.
 - The base cache holds 3 trees at the finest level and 1 at each coarser

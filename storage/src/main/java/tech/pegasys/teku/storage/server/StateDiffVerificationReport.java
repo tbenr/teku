@@ -49,8 +49,9 @@ import tech.pegasys.teku.infrastructure.unsigned.UInt64;
  *     nor on an archive database the retention window keeps, directly or as a link of their
  *     reconstruction chain: no read serves them and no retention rule deletes them. Empty when the
  *     retained nodes are not defined: an archive database without a recorded window start. A
- *     warning only, not part of {@link #hasProblems()}: switching an archive database to prune mode
- *     leaves such nodes behind (decisions log entry 88)
+ *     warning only, not part of {@link #hasProblems()}: the node a fork child leaves for a
+ *     canonical block outside any checkpoint chain stays behind once an archive window passes it
+ *     (decisions log entry 96). {@link Database#pruneStateDiffs} deletes such nodes
  */
 public record StateDiffVerificationReport(
     long nodeCount,

@@ -80,7 +80,9 @@ import tech.pegasys.teku.storage.api.StorageUpdate;
 import tech.pegasys.teku.storage.archive.BlobSidecarsArchiver;
 import tech.pegasys.teku.storage.server.Database;
 import tech.pegasys.teku.storage.server.DatabaseStorageException;
+import tech.pegasys.teku.storage.server.ShuttingDownException;
 import tech.pegasys.teku.storage.server.StateDiffDagConfig;
+import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateStorageMode;
 import tech.pegasys.teku.storage.server.kvstore.KvStoreAccessor.KvStoreTransaction;
 import tech.pegasys.teku.storage.server.kvstore.KvStoreDatabase.DataColumnSidecarType;
@@ -975,7 +977,7 @@ class KvStoreDatabaseTest {
     final AnchorPoint genesis = fixture.genesis;
     fixture.open(StateDiffDagConfig.disabled()).storeInitialAnchor(genesis);
 
-    final KvStoreCombinedDao dao = fixture.dao;
+    final KvStoreCombinedDao dao = fixture.dao();
     // The last write of the bootstrap transaction fails
     final KvStoreDatabase database =
         new KvStoreDatabase(
@@ -1011,8 +1013,8 @@ class KvStoreDatabaseTest {
     final StateDiffFixture fixture = new StateDiffFixture();
     final AnchorPoint genesis = fixture.genesis;
     fixture.open(STATE_DIFFS_ENABLED).storeInitialAnchor(genesis);
-    assertThat(fixture.dao.getStateDiffNode(genesis.getRoot())).isPresent();
-    try (final HotUpdater updater = fixture.dao.hotUpdater()) {
+    assertThat(fixture.dao().getStateDiffNode(genesis.getRoot())).isPresent();
+    try (final HotUpdater updater = fixture.dao().hotUpdater()) {
       updater.putStateDiffNode(genesis.getRoot(), Bytes.of(2, 2, 3));
       updater.commit();
     }
@@ -1033,11 +1035,11 @@ class KvStoreDatabaseTest {
   void stateDiffs_databaseOfAnotherFormatFailsAtOpen() {
     final StateDiffFixture fixture = new StateDiffFixture();
     fixture.open(STATE_DIFFS_ENABLED).storeInitialAnchor(fixture.genesis);
-    assertThat(fixture.dao.getStateDiffMode()).contains(Bytes.of(2));
+    assertThat(fixture.dao().getStateDiffMode()).contains(Bytes.of(2));
 
     // Marker 1, as earlier experimental builds wrote it, and one no build wrote yet
     for (final Bytes marker : List.of(Bytes.of(1), Bytes.of(3))) {
-      try (final HotUpdater updater = fixture.dao.hotUpdater()) {
+      try (final HotUpdater updater = fixture.dao().hotUpdater()) {
         updater.setStateDiffMode(marker);
         updater.commit();
       }
@@ -1048,8 +1050,52 @@ class KvStoreDatabaseTest {
             .isInstanceOfSatisfying(
                 DatabaseStorageException.class, e -> assertThat(e.isUnrecoverable()).isTrue())
             .hasMessageContaining("Unknown state diff storage format " + marker);
+        fixture.reopenAfterRefusedOpen();
       }
     }
+  }
+
+  @Test
+  void stateDiffs_pruneAndMinimalModeRefusedWhileFinalizedStatesOfArchiveModeAreStored() {
+    final StateDiffFixture fixture = new StateDiffFixture();
+    fixture.open(STATE_DIFFS_ENABLED, StateStorageMode.ARCHIVE).storeInitialAnchor(fixture.genesis);
+    assertThat(fixture.dao().getStateDiffWindowStart()).contains(UInt64.ZERO);
+
+    for (final StateStorageMode mode : List.of(StateStorageMode.PRUNE, StateStorageMode.MINIMAL)) {
+      // Opened by the node, and by the debug tools, whatever the configuration
+      for (final StateDiffDagConfig config :
+          List.of(STATE_DIFFS_ENABLED, StateDiffDagConfig.disabled())) {
+        assertThatThrownBy(() -> fixture.open(config, mode))
+            .isInstanceOfSatisfying(
+                DatabaseStorageException.class, e -> assertThat(e.isUnrecoverable()).isTrue())
+            .hasMessageContaining("from epoch 0")
+            .hasMessageContaining(mode + " mode")
+            .hasMessageContaining("debug-tools db prune-state-diffs");
+        // The refused open closed the store it was given
+        assertThatThrownBy(() -> fixture.db.getRaw(fixture.schema.getVariableStateDiffMode()))
+            .isInstanceOf(ShuttingDownException.class);
+        fixture.reopenAfterRefusedOpen();
+      }
+    }
+    final Database archive = fixture.open(STATE_DIFFS_ENABLED, StateStorageMode.ARCHIVE);
+
+    // Pruned, the database has no window start and opens in every mode
+    assertThat(archive.pruneStateDiffs(__ -> {})).isEqualTo(new StateDiffPruneReport(1, 0, 0));
+    assertThat(fixture.dao().getStateDiffWindowStart()).isEmpty();
+    for (final StateStorageMode mode : StateStorageMode.values()) {
+      assertThat(fixture.open(STATE_DIFFS_ENABLED, mode).isStateDiffStorageActive()).isTrue();
+    }
+  }
+
+  @Test
+  void stateDiffs_minimalModeOpensDatabaseCreatedInPruneMode() {
+    final StateDiffFixture fixture = new StateDiffFixture();
+    fixture.open(STATE_DIFFS_ENABLED).storeInitialAnchor(fixture.genesis);
+    assertThat(fixture.dao().getStateDiffWindowStart()).isEmpty();
+
+    assertThat(
+            fixture.open(STATE_DIFFS_ENABLED, StateStorageMode.MINIMAL).isStateDiffStorageActive())
+        .isTrue();
   }
 
   @Test
@@ -1060,10 +1106,10 @@ class KvStoreDatabaseTest {
     final Bytes32 hash =
         TreeDiffCodec.supernodeHashes(
                 StateDiffNodeRecordCodec.decode(
-                        fixture.dao.getStateDiffNode(anchorRoot).orElseThrow())
+                        fixture.dao().getStateDiffNode(anchorRoot).orElseThrow())
                     .payload())
             .getFirst();
-    try (final HotUpdater updater = fixture.dao.hotUpdater()) {
+    try (final HotUpdater updater = fixture.dao().hotUpdater()) {
       updater.deleteStateSupernode(hash);
       updater.commit();
     }
@@ -1095,7 +1141,7 @@ class KvStoreDatabaseTest {
             new Checkpoint(UInt64.ZERO, genesis.getRoot()),
             genesis.getState(),
             Optional.empty());
-    final KvStoreCombinedDao dao = spy(fixture.dao);
+    final KvStoreCombinedDao dao = spy(fixture.dao());
     final KvStoreDatabase database =
         new KvStoreDatabase(
             dao,
@@ -1127,14 +1173,14 @@ class KvStoreDatabaseTest {
     final StateDiffDag dag =
         new StateDiffDag(fixture.spec, StateDiffDag.DEFAULT_LEVELS, metricsSystem);
     final StateDiffHotStateStorage storage =
-        new StateDiffHotStateStorage(fixture.dao, dag, fixture.spec, false, 0);
+        new StateDiffHotStateStorage(fixture.dao(), dag, fixture.spec, false, 0);
     final BeaconState anchorState = storage.loadLatestFinalizedState().orElseThrow();
     final BeaconState childState =
         anchorState.updated(
             state -> state.setSlot(fixture.spec.computeStartSlotAtEpoch(UInt64.ONE)));
 
-    try (final HotUpdater updater = fixture.dao.hotUpdater()) {
-      final StateDiffDagTransaction transaction = dag.begin(fixture.dao, updater);
+    try (final HotUpdater updater = fixture.dao().hotUpdater()) {
+      final StateDiffDagTransaction transaction = dag.begin(fixture.dao(), updater);
       transaction.writeNode(
           Bytes32.fromHexStringLenient("0x01"),
           childState,
@@ -1164,13 +1210,13 @@ class KvStoreDatabaseTest {
     final FinalizedUpdater updater = mock(FinalizedUpdater.class);
 
     // The finalized states of an archive database are the DAG's nodes
-    new StateDiffHotStateStorage(fixture.dao, dag, fixture.spec, true, 0)
+    new StateDiffHotStateStorage(fixture.dao(), dag, fixture.spec, true, 0)
         .addFinalizedState(updater, fixture.genesis.getRoot(), fixture.genesis.getState());
     verifyNoInteractions(updater);
 
     // Only an archive database stores finalized states, so another mode never asks for it
     final StateDiffHotStateStorage pruneStorage =
-        new StateDiffHotStateStorage(fixture.dao, dag, fixture.spec, false, 0);
+        new StateDiffHotStateStorage(fixture.dao(), dag, fixture.spec, false, 0);
     assertThatThrownBy(
             () ->
                 pruneStorage.addFinalizedState(
@@ -1186,9 +1232,12 @@ class KvStoreDatabaseTest {
 
     assertThat(database.isStateDiffStorageActive()).isFalse();
     assertThat(database.createMemoryStore().orElseThrow().stateDiffStorageActive()).isFalse();
-    assertThat(fixture.dao.getStateDiffMode()).isEmpty();
-    assertThat(fixture.dao.getLatestFinalizedState()).contains(fixture.genesis.getState());
+    assertThat(fixture.dao().getStateDiffMode()).isEmpty();
+    assertThat(fixture.dao().getLatestFinalizedState()).contains(fixture.genesis.getState());
     assertThatThrownBy(database::verifyStateDiffs)
+        .isInstanceOf(IllegalStateException.class)
+        .hasMessage("State diff storage is not active");
+    assertThatThrownBy(() -> database.pruneStateDiffs(__ -> {}))
         .isInstanceOf(IllegalStateException.class)
         .hasMessage("State diff storage is not active");
   }
@@ -1202,9 +1251,9 @@ class KvStoreDatabaseTest {
     database.storeInitialAnchor(fixture.genesis);
 
     assertThat(database.isStateDiffStorageActive()).isTrue();
-    assertThat(fixture.dao.getStateDiffMode()).isPresent();
-    assertThat(fixture.dao.getStateDiffNode(fixture.genesis.getRoot())).isPresent();
-    assertThat(fixture.dao.getLatestFinalizedState()).isEmpty();
+    assertThat(fixture.dao().getStateDiffMode()).isPresent();
+    assertThat(fixture.dao().getStateDiffNode(fixture.genesis.getRoot())).isPresent();
+    assertThat(fixture.dao().getLatestFinalizedState()).isEmpty();
     assertThat(database.createMemoryStore().orElseThrow().stateDiffStorageActive()).isTrue();
   }
 
@@ -1220,9 +1269,9 @@ class KvStoreDatabaseTest {
     assertThat(storeData.stateDiffStorageActive()).isTrue();
     assertThat(storeData.latestFinalized().getState()).isEqualTo(fixture.genesis.getState());
     assertThat(database.isStateDiffStorageActive()).isTrue();
-    assertThat(fixture.dao.getStateDiffMode()).isPresent();
-    assertThat(fixture.dao.getStateDiffNode(fixture.genesis.getRoot())).isPresent();
-    assertThat(fixture.dao.getLatestFinalizedState()).isEmpty();
+    assertThat(fixture.dao().getStateDiffMode()).isPresent();
+    assertThat(fixture.dao().getStateDiffNode(fixture.genesis.getRoot())).isPresent();
+    assertThat(fixture.dao().getLatestFinalizedState()).isEmpty();
   }
 
   @Test
@@ -1275,19 +1324,40 @@ class KvStoreDatabaseTest {
   private static class StateDiffFixture {
     private final Spec spec = TestSpecFactory.createMinimalAltair();
     private final V6SchemaCombinedSnapshot schema = V6SchemaCombinedSnapshot.createV6(spec);
-    private final MockKvStoreInstance db =
-        MockKvStoreInstance.createEmpty(schema.getAllColumns(), schema.getAllVariables());
-    private final KvStoreCombinedDao dao =
-        new CombinedKvStoreDao<>(
-            db, schema, new V4FinalizedStateSnapshotStorageLogic<>(1), new StubMetricsSystem());
     private final AnchorPoint genesis =
         AnchorPoint.fromGenesisState(spec, ChainBuilder.create(spec).generateGenesis().getState());
+    private MockKvStoreInstance db =
+        MockKvStoreInstance.createEmpty(schema.getAllColumns(), schema.getAllVariables());
+    private KvStoreCombinedDao dao = createDao();
+
+    private KvStoreCombinedDao dao() {
+      return dao;
+    }
+
+    /**
+     * Reopens the store, keeping its data, after an open that was refused closed it, as a node
+     * restarted with another configuration would.
+     */
+    private void reopenAfterRefusedOpen() {
+      db = db.reopen();
+      dao = createDao();
+    }
+
+    private KvStoreCombinedDao createDao() {
+      return new CombinedKvStoreDao<>(
+          db, schema, new V4FinalizedStateSnapshotStorageLogic<>(1), new StubMetricsSystem());
+    }
 
     private Database open(final StateDiffDagConfig stateDiffDagConfig) {
+      return open(stateDiffDagConfig, StateStorageMode.PRUNE);
+    }
+
+    private Database open(
+        final StateDiffDagConfig stateDiffDagConfig, final StateStorageMode storageMode) {
       return KvStoreDatabase.createWithStateSnapshots(
           db,
           schema,
-          StateStorageMode.PRUNE,
+          storageMode,
           1,
           false,
           spec,

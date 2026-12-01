@@ -16,6 +16,8 @@ package tech.pegasys.teku.storage.server;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 import static org.junit.jupiter.api.Assumptions.assumeTrue;
+import static tech.pegasys.teku.storage.server.StateStorageMode.ARCHIVE;
+import static tech.pegasys.teku.storage.server.StateStorageMode.MINIMAL;
 import static tech.pegasys.teku.storage.server.StateStorageMode.PRUNE;
 
 import java.io.File;
@@ -25,6 +27,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.Comparator;
+import java.util.List;
 import java.util.Optional;
 import java.util.stream.Stream;
 import org.junit.jupiter.api.Test;
@@ -35,6 +38,8 @@ import tech.pegasys.teku.ethereum.execution.types.Eth1Address;
 import tech.pegasys.teku.infrastructure.metrics.StubMetricsSystem;
 import tech.pegasys.teku.spec.Spec;
 import tech.pegasys.teku.spec.TestSpecFactory;
+import tech.pegasys.teku.spec.datastructures.state.AnchorPoint;
+import tech.pegasys.teku.spec.generator.ChainBuilder;
 import tech.pegasys.teku.storage.storageSystem.SupportedDatabaseVersionArgumentsProvider;
 
 public class VersionedDatabaseFactoryTest {
@@ -168,6 +173,61 @@ public class VersionedDatabaseFactoryTest {
   }
 
   @Test
+  public void createDatabase_refusedOpenKeepsPreviousStorageMode() throws Exception {
+    assumeTrue(DatabaseVersion.tryLoadRocksdbLibrary());
+    // A state diff archive database records a window start with its anchor
+    try (final Database db = stateDiffsFactory(DatabaseVersion.V6, ARCHIVE).createDatabase()) {
+      db.storeInitialAnchor(
+          AnchorPoint.fromGenesisState(
+              spec, ChainBuilder.create(spec).generateGenesis().getState()));
+    }
+    assertStorageModeSaved(dataDir, ARCHIVE);
+
+    // Prune and minimal mode are refused until the finalized states kept in archive mode are
+    // deleted
+    for (final StateStorageMode mode : List.of(PRUNE, MINIMAL)) {
+      assertThatThrownBy(() -> stateDiffsFactory(DatabaseVersion.V6, mode).createDatabase())
+          .isInstanceOf(DatabaseStorageException.class)
+          .hasMessageContaining("debug-tools db prune-state-diffs");
+      assertStorageModeSaved(dataDir, ARCHIVE);
+    }
+
+    // The refused open released the database, and the offline tools, which open it in its
+    // recorded mode, still do: once pruned it opens in the new mode
+    try (final Database db = stateDiffsFactory(DatabaseVersion.V6, ARCHIVE).createDatabase()) {
+      db.pruneStateDiffs(__ -> {});
+    }
+    createAndCloseDatabase(stateDiffsFactory(DatabaseVersion.V6, MINIMAL));
+    assertStorageModeSaved(dataDir, MINIMAL);
+  }
+
+  @Test
+  public void createDatabase_failedFirstOpenRecordsRequestedStorageMode() throws Exception {
+    // A network file of another network fails the open before any store is opened
+    Files.writeString(
+        dataDir.resolve(VersionedDatabaseFactory.NETWORK_FILENAME),
+        "fork_version: \"0xdeadbeef\"\n");
+    final DatabaseFactory dbFactory =
+        new VersionedDatabaseFactory(
+            new StubMetricsSystem(),
+            dataDir,
+            StorageConfiguration.builder()
+                .specProvider(spec)
+                .eth1DepositContract(eth1Address)
+                .dataStorageMode(MINIMAL)
+                .build(),
+            Optional.empty());
+
+    assertThatThrownBy(dbFactory::createDatabase)
+        .isInstanceOf(DatabaseStorageException.class)
+        .hasMessageContaining("fork version");
+
+    // Without the file, the next start without --data-storage-mode would take the directory for a
+    // prune one
+    assertStorageModeSaved(dataDir, MINIMAL);
+  }
+
+  @Test
   public void createDatabase_freshDbWithBlobDbEnabled_persistsEnabledMode() throws Exception {
     createAndCloseDatabase(blobDbFactory(true));
     assertBlobDbModeSaved(dataDir, true);
@@ -255,13 +315,18 @@ public class VersionedDatabaseFactoryTest {
   }
 
   private VersionedDatabaseFactory stateDiffsFactory(final DatabaseVersion createDbVersion) {
+    return stateDiffsFactory(createDbVersion, DATA_STORAGE_MODE);
+  }
+
+  private VersionedDatabaseFactory stateDiffsFactory(
+      final DatabaseVersion createDbVersion, final StateStorageMode storageMode) {
     return new VersionedDatabaseFactory(
         new StubMetricsSystem(),
         dataDir,
         StorageConfiguration.builder()
             .specProvider(spec)
             .eth1DepositContract(eth1Address)
-            .dataStorageMode(DATA_STORAGE_MODE)
+            .dataStorageMode(storageMode)
             .dataStorageCreateDbVersion(createDbVersion)
             .stateDiffsEnabled(true)
             .build(),
