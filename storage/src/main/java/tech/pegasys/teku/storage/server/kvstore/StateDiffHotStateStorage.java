@@ -13,6 +13,8 @@
 
 package tech.pegasys.teku.storage.server.kvstore;
 
+import static com.google.common.base.Preconditions.checkState;
+
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashSet;
@@ -213,14 +215,12 @@ class StateDiffHotStateStorage implements HotStateStorage {
   /**
    * {@inheritDoc}
    *
-   * <p>Nothing on an archive database, whose finalized states are the DAG's nodes.
+   * <p>Writes nothing: the finalized states of an archive database are the DAG's nodes.
    */
   @Override
   public void addFinalizedState(
       final FinalizedUpdater updater, final Bytes32 blockRoot, final BeaconState state) {
-    if (!storesFinalizedStates) {
-      updater.addFinalizedState(blockRoot, state);
-    }
+    checkState(storesFinalizedStates, "Not the state diff storage of an archive database");
   }
 
   @Override

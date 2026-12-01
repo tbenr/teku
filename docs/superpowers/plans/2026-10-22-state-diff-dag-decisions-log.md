@@ -2102,7 +2102,7 @@ branch is cut yet.
 
 ## Verify reports unretained nodes (2026-12-01, on tip d033de41ef)
 
-96. **DERIVED, severity a RULING (Enrico). `verify-state-diffs` lists the stored nodes that nothing retains, as a warning outside `hasProblems()`.**
+96. **DERIVED, severity a RULING (Enrico). `verify-state-diffs` lists the stored nodes that nothing retains, as a warning outside `hasProblems()`; the dead legacy write of `addFinalizedState` is gone.**
     Asked for by Enrico, with the severity decided beforehand: the list is
     printed but does not fail the command, because entry 88's "archive to
     prune" finding is unfixed and the command is a deploy gate on live boxes.
@@ -2193,3 +2193,10 @@ branch is cut yet.
     checkpoint sync without the anchor block; not reproduced. Backfill
     indexes the anchor block itself (`HistoricalBlockSyncService`), so the
     state is short-lived.
+
+    **`addFinalizedState`.** Both callers (`updateFinalizedDataArchiveMode`
+    and `putFinalizedState`) run only when `storesFinalizedStates()`, the
+    flag the state diff storage is built with, so its legacy write for a
+    non-archive storage could not run. It is now a `checkState` on the flag
+    that writes nothing; `KvStoreDatabaseTest` covers both sides. No test
+    relied on the old branch.

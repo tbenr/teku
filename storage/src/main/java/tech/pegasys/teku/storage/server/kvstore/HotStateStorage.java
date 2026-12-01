@@ -76,7 +76,7 @@ interface HotStateStorage {
 
   /**
    * Writes the finalized state of {@code blockRoot} of an archive database, unless the state diff
-   * DAG holds the finalized states.
+   * DAG holds the finalized states. Called on an archive database only.
    */
   void addFinalizedState(FinalizedUpdater updater, Bytes32 blockRoot, BeaconState state);
 

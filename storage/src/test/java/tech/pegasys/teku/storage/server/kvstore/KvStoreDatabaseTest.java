@@ -28,6 +28,7 @@ import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.spy;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
+import static org.mockito.Mockito.verifyNoInteractions;
 import static org.mockito.Mockito.when;
 
 import com.google.errorprone.annotations.MustBeClosed;
@@ -1153,6 +1154,28 @@ class KvStoreDatabaseTest {
             metricsSystem.getLabelledCounterValue(
                 TekuMetricCategory.STORAGE, "state_diff_base_cache_total", "miss"))
         .isZero();
+  }
+
+  @Test
+  void stateDiffs_addFinalizedStateWritesNothingAndOnlyOnAnArchiveDatabase() {
+    final StateDiffFixture fixture = new StateDiffFixture();
+    final StateDiffDag dag =
+        new StateDiffDag(fixture.spec, StateDiffDag.DEFAULT_LEVELS, new StubMetricsSystem());
+    final FinalizedUpdater updater = mock(FinalizedUpdater.class);
+
+    // The finalized states of an archive database are the DAG's nodes
+    new StateDiffHotStateStorage(fixture.dao, dag, fixture.spec, true, 0)
+        .addFinalizedState(updater, fixture.genesis.getRoot(), fixture.genesis.getState());
+    verifyNoInteractions(updater);
+
+    // Only an archive database stores finalized states, so another mode never asks for it
+    final StateDiffHotStateStorage pruneStorage =
+        new StateDiffHotStateStorage(fixture.dao, dag, fixture.spec, false, 0);
+    assertThatThrownBy(
+            () ->
+                pruneStorage.addFinalizedState(
+                    updater, fixture.genesis.getRoot(), fixture.genesis.getState()))
+        .isInstanceOf(IllegalStateException.class);
   }
 
   @Test
