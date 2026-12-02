@@ -16,7 +16,6 @@ package tech.pegasys.teku.storage.server.kvstore;
 import java.util.Map;
 import java.util.Optional;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import org.apache.logging.log4j.LogManager;
 import org.apache.logging.log4j.Logger;
@@ -30,6 +29,7 @@ import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdater;
+import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdaterSource;
 
 /**
  * Hot states and the finalized checkpoint block state stored whole in the legacy columns. When
@@ -79,7 +79,7 @@ class LegacyHotStateStorage implements HotStateStorage {
    * stored.
    */
   @Override
-  public Optional<HotStateStorage> activateIfRequested(final Supplier<HotUpdater> hotUpdaters) {
+  public Optional<HotStateStorage> activateIfRequested(final HotUpdaterSource hotUpdaters) {
     if (requestedStateDiffStorage.isEmpty()) {
       return Optional.empty();
     }
@@ -89,7 +89,7 @@ class LegacyHotStateStorage implements HotStateStorage {
     }
     final Checkpoint finalizedCheckpoint = dao.getFinalizedCheckpoint().orElseThrow();
     final StateDiffHotStateStorage stateDiffStorage = requestedStateDiffStorage.get();
-    try (final HotUpdater updater = hotUpdaters.get()) {
+    try (final HotUpdater updater = hotUpdaters.hotUpdater()) {
       stateDiffStorage.writeAnchorSnapshot(
           updater, finalizedCheckpoint, latestFinalizedState.get());
       updater.deleteLatestFinalizedState();
@@ -165,7 +165,7 @@ class LegacyHotStateStorage implements HotStateStorage {
 
   @Override
   public StateDiffPruneReport pruneNodes(
-      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
+      final HotUpdaterSource hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
     throw new IllegalStateException("State diff storage is not active");
   }
 }

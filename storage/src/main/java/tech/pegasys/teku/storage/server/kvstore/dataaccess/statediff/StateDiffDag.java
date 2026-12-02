@@ -29,7 +29,6 @@ import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
 import java.util.function.Function;
 import java.util.function.Predicate;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
@@ -435,7 +434,7 @@ public class StateDiffDag {
    */
   public StateDiffPruneReport deleteNodesExcept(
       final KvStoreCombinedDao dao,
-      final Supplier<KvStoreCombinedDao.HotUpdater> hotUpdaters,
+      final KvStoreCombinedDao.HotUpdaterSource hotUpdaters,
       final Set<Bytes32> retainedRoots,
       final Consumer<StateDiffPruneReport> progress) {
     long nodeCount = 0;
@@ -444,7 +443,7 @@ public class StateDiffDag {
     try (final Stream<ColumnEntry<Bytes32, Bytes>> nodes = dao.streamStateDiffNodes()) {
       final Iterator<ColumnEntry<Bytes32, Bytes>> iterator = nodes.iterator();
       while (iterator.hasNext()) {
-        try (final KvStoreCombinedDao.HotUpdater updater = hotUpdaters.get()) {
+        try (final KvStoreCombinedDao.HotUpdater updater = hotUpdaters.hotUpdater()) {
           final StateDiffDagTransaction transaction = begin(dao, updater);
           int batchNodes = 0;
           while (batchNodes < DELETION_BATCH_NODES && iterator.hasNext()) {

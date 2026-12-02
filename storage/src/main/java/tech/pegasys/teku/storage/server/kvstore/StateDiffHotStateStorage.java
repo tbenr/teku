@@ -24,7 +24,6 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.function.Consumer;
 import java.util.function.Function;
-import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.Stream;
 import org.apache.logging.log4j.LogManager;
@@ -46,6 +45,7 @@ import tech.pegasys.teku.storage.server.StateStorageMode;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdater;
+import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdaterSource;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.statediff.FinalizedRetention;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.statediff.StateDiffDag;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.statediff.StateDiffDagTransaction;
@@ -211,7 +211,7 @@ class StateDiffHotStateStorage implements HotStateStorage {
   }
 
   @Override
-  public Optional<HotStateStorage> activateIfRequested(final Supplier<HotUpdater> hotUpdaters) {
+  public Optional<HotStateStorage> activateIfRequested(final HotUpdaterSource hotUpdaters) {
     return Optional.empty();
   }
 
@@ -613,7 +613,7 @@ class StateDiffHotStateStorage implements HotStateStorage {
    */
   @Override
   public StateDiffPruneReport pruneNodes(
-      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
+      final HotUpdaterSource hotUpdaters, final Consumer<StateDiffPruneReport> progress) {
     final Checkpoint anchor =
         dao.getFinalizedCheckpoint()
             .orElseThrow(() -> new IllegalStateException("No finalized checkpoint"));
@@ -662,8 +662,8 @@ class StateDiffHotStateStorage implements HotStateStorage {
   }
 
   private void updateWindowStart(
-      final Supplier<HotUpdater> hotUpdaters, final Consumer<StateDiffDagTransaction> change) {
-    try (final HotUpdater updater = hotUpdaters.get()) {
+      final HotUpdaterSource hotUpdaters, final Consumer<StateDiffDagTransaction> change) {
+    try (final HotUpdater updater = hotUpdaters.hotUpdater()) {
       final StateDiffDagTransaction transaction = dag.begin(dao, updater);
       change.accept(transaction);
       transaction.commit();

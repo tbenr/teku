@@ -334,6 +334,13 @@ public interface KvStoreCombinedDao extends AutoCloseable {
 
   interface CombinedUpdater extends HotUpdater, FinalizedUpdater {}
 
+  /** Opens the hot updater of each transaction. Whoever opens one closes it. */
+  @FunctionalInterface
+  interface HotUpdaterSource {
+    @MustBeClosed
+    HotUpdater hotUpdater();
+  }
+
   interface HotUpdater extends AutoCloseable {
     void addHotBlock(BlockAndCheckpoints blockAndCheckpointEpochs);
 

@@ -15,7 +15,6 @@ package tech.pegasys.teku.storage.server.kvstore;
 
 import java.util.Optional;
 import java.util.function.Consumer;
-import java.util.function.Supplier;
 import org.apache.tuweni.bytes.Bytes32;
 import tech.pegasys.teku.infrastructure.unsigned.UInt64;
 import tech.pegasys.teku.spec.datastructures.state.Checkpoint;
@@ -25,6 +24,7 @@ import tech.pegasys.teku.storage.server.StateDiffPruneReport;
 import tech.pegasys.teku.storage.server.StateDiffVerificationReport;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.FinalizedUpdater;
 import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdater;
+import tech.pegasys.teku.storage.server.kvstore.dataaccess.KvStoreCombinedDao.HotUpdaterSource;
 
 /**
  * How the database stores hot states and the state of the finalized checkpoint block: whole states
@@ -60,7 +60,7 @@ interface HotStateStorage {
    *
    * @return the storage to use from now on, when the database switched
    */
-  Optional<HotStateStorage> activateIfRequested(Supplier<HotUpdater> hotUpdaters);
+  Optional<HotStateStorage> activateIfRequested(HotUpdaterSource hotUpdaters);
 
   /**
    * Writes the state of the initial anchor of a new database to {@code updater}.
@@ -105,7 +105,7 @@ interface HotStateStorage {
    * @throws IllegalStateException when state diff storage is not active
    */
   StateDiffPruneReport pruneNodes(
-      Supplier<HotUpdater> hotUpdaters, Consumer<StateDiffPruneReport> progress);
+      HotUpdaterSource hotUpdaters, Consumer<StateDiffPruneReport> progress);
 
   /** The hot state changes of one storage update, written to its hot transaction. */
   interface HotStateUpdate {
