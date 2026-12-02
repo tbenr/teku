@@ -21,6 +21,7 @@ import static tech.pegasys.teku.infrastructure.statediff.SyntheticState.SCHEMA;
 import static tech.pegasys.teku.infrastructure.statediff.SyntheticState.VALIDATOR_EFFECTIVE_BALANCE;
 import static tech.pegasys.teku.infrastructure.statediff.SyntheticState.fieldGIndex;
 
+import it.unimi.dsi.fastutil.ints.IntSet;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -41,7 +42,8 @@ class TreeDiffChainApplicationTest {
 
   private final Random random = new Random(5);
   private final Map<Bytes32, Bytes> supernodeStore = new HashMap<>();
-  private final TreeDiffer differ = new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS);
+  private final TreeDiffer differ =
+      new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS, IntSet.of());
   private final SupernodeSource source = TestTreeDiffs.source(supernodeStore);
   private final TreeDiffApplier applier = new TreeDiffApplier(SCHEMA);
 
@@ -128,6 +130,51 @@ class TreeDiffChainApplicationTest {
             () -> applier.startChain(SCHEMA.getDefaultTree(), source).apply(leafInOwnDeltaField))
         .isInstanceOf(IllegalArgumentException.class)
         .hasMessageContaining("delta field");
+  }
+
+  @Test
+  void chainAppliesWhenAFieldBecomesADeltaField() {
+    final TreeDiffer undeclared = new TreeDiffer(SCHEMA, IntSet.of(), IntSet.of());
+    final TreeNode s0 = SyntheticState.create(random, VALIDATOR_COUNT);
+    final TreeNode s1 = SyntheticState.setBalance(s0, 3, 1234);
+    final TreeNode s2 = SyntheticState.setBalance(s1, 4, 5678);
+    final TreeDiff snapshot = undeclared.diff(SCHEMA.getDefaultTree(), s0, supernodeStore::put);
+    final TreeDiff asLeaves = undeclared.diff(s0, s1, supernodeStore::put);
+    final TreeDiff asDeltas = diff(s1, s2);
+    assertThat(snapshot.deltas()).isEmpty();
+    assertThat(asLeaves.deltas()).isEmpty();
+    assertThat(asDeltas.deltas()).hasSize(1);
+
+    final TreeDiffApplier.ChainApplication chain =
+        applier.startChain(SCHEMA.getDefaultTree(), source);
+    List.of(snapshot, asLeaves, asDeltas).forEach(chain::apply);
+    final TreeNode applied = chain.finish();
+
+    assertThat(applied.hashTreeRoot()).isEqualTo(s2.hashTreeRoot());
+    assertThat(SyntheticState.serialize(applied)).isEqualTo(SyntheticState.serialize(s2));
+  }
+
+  @Test
+  void chainIsRejectedWhenADeltaFieldStopsBeingOne() {
+    final TreeDiffer undeclared = new TreeDiffer(SCHEMA, IntSet.of(), IntSet.of());
+    final TreeNode s0 = SyntheticState.create(random, VALIDATOR_COUNT);
+    final TreeNode s1 = SyntheticState.setBalance(s0, 3, 1234);
+    final List<TreeDiff> asDeltas = chainDiffs(List.of(s0));
+    final TreeDiff asLeaves = undeclared.diff(s0, s1, supernodeStore::put);
+    assertThat(asLeaves.deltas()).isEmpty();
+    assertThat(asLeaves.leaves()).isNotEmpty();
+
+    final TreeDiffApplier.ChainApplication chain =
+        applier.startChain(SCHEMA.getDefaultTree(), source);
+    asDeltas.forEach(chain::apply);
+
+    // The leaves are those of the balances, which the chain still holds as pending deltas
+    assertThatThrownBy(() -> chain.apply(asLeaves))
+        .isInstanceOf(IllegalArgumentException.class)
+        .hasMessageContaining("delta field");
+    // On its own, as a chain of one, the same diff applies
+    final TreeNode applied = TestTreeDiffs.apply(applier, s0, asLeaves, source);
+    assertThat(applied.hashTreeRoot()).isEqualTo(s1.hashTreeRoot());
   }
 
   @Test

@@ -513,6 +513,22 @@ walks the two trees schema-guided from the state container down:
 - For fields configured as **delta fields** (balances, inactivity scores; found
   by field name through the schema at that slot), read both packed UInt64
   lists and emit a delta section.
+- For fields configured as **queue fields** (the pending deposits, partial
+  withdrawals and consolidations, and from Gloas the builder pending
+  withdrawals, the builder pending payments and the PTC window; found the same
+  way), look up the elements of both and find the fewest taken off the front
+  such that the target begins with the base's remaining elements. If there are
+  any, the walk of the field stops at each remaining element and emits a copy
+  of the base's element when it differs from what the base holds at that
+  position; everything else about the field comes out of the walk as for any
+  subtree. A field that changed in any other way is walked as any subtree
+  (decision 99). The two kinds of field commit to different things: a queue
+  field is a hint to the differ, of which the payload and the applier know
+  nothing, so the list can change freely; a delta field is part of the stored
+  format, because the deltas of a chain are folded before they are applied
+  (5.7) and a chain that holds deltas of a field rejects a later diff writing
+  the field any other way, so a field can become a delta field but cannot
+  stop being one.
 - For all other subtrees, recurse comparing hashes. At a leaf, emit the leaf.
   At an `SszSuperNode`, emit a patch of its changed and appended elements when
   the base holds a non-empty supernode of the same depth there and the patch
@@ -569,7 +585,10 @@ section are sorted and delta-coded.
 4. `ZEROED`: count, then gIndex deltas of subtrees to replace with the zero tree
    of the matching depth.
 5. `COPIED`: count, then (target gIndex, source gIndex) of subtrees equal to
-   another field of the base (participation rotation).
+   a subtree the base holds elsewhere: a whole field equal to another field of
+   the base (participation rotation), or an element of a queue field that
+   moved towards the front (6.1, decision 99). The source is read from the
+   base as it was before the diff is applied.
 6. `DELTA`: for each delta field: field index, raw length, compressed length,
    then the field's delta block compressed as one zstd frame (payload version
    2, decision 63). The raw block is base count, target count, then zigzag
@@ -625,13 +644,21 @@ change behind the format version.
 
 Measured (decision 61, window soak): balances 3.9 MB raw per node, every node;
 inactivity scores 2.4 MB raw on one node in four; nodes 1.47 MiB on disk
-against 5.35 MB raw under RocksDB LZ4, uncompressed at the bottom-most level.
+against 5.35 MB raw under RocksDB LZ4, which every level uses, the bottom-most
+included (decision 99 corrects the reading of decisions 42 and 63).
 Payload version 2 compresses each delta block with zstd (decision 63): on a
 synthetic mainnet-like node (2M balances, 12k leaves) the payload drops from
 6.4 MB to 1.4 MB, balances 4.0 MB to 1.0 MB (4.0x), a 2M-element inactivity
 block of zeros to 212 bytes, for about 17 ms of compression and 6 ms of
 decompression per node. The ratio on real data is read off
 `section_bytes_total{section=deltas|deltas_compressed}`.
+
+Queue shifts (decision 99): with the deltas compressed, 81% of a real
+one-epoch mainnet node of 1,369,970 bytes was leaves of `pending_deposits`,
+every queued deposit written again at its new position after 8 were taken off
+the front; participation was 3.5%. With the shift stored as copies the same
+node is 332,412 bytes, and a 16-epoch node 561,632 instead of 1,729,472.
+Measured locally on real states, not soaked.
 
 Supernode patches (decisions 69-71): on a synthetic node with 25 changed
 supernodes (20 with one changed validator, 4 with three, 1 with ten) and 4

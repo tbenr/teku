@@ -4,8 +4,9 @@ Status: implemented behind a hidden flag, for prune nodes and for archive nodes
 (finalized states in the DAG, optional retention window), with node payload
 version 2. Soaked on mainnet (local clones, and an archive and a minimal box on
 AWS since 2026-10-29); the first build was also soaked on sepolia (Gloas), and
-the Fulu to Gloas fork crossing was verified on a kurtosis devnet. Living
-document, last updated 2026-11-16.
+the Fulu to Gloas fork crossing was verified on a kurtosis devnet. Not the
+default: that is gated by a finality stall test against master that has not
+been run (decisions log 87). Living document, last updated 2026-12-02.
 
 Design: [docs/superpowers/specs/2026-10-22-state-diff-dag-design.md](superpowers/specs/2026-10-22-state-diff-dag-design.md).
 Every non-obvious decision and all measurements:
@@ -19,7 +20,10 @@ With state diff storage, epoch-boundary states are stored as a DAG of small
 tree-based diffs keyed by checkpoint-block root. Finalization becomes a pointer
 move, the finalized anchor and hot epoch states are reconstructed from a
 snapshot plus a bounded chain of diffs, and old nodes are pruned as finality
-advances. Snapshots store the validator supernodes once, content-addressed and
+advances. A snapshot is written every 256 epochs; the nodes between are diffs
+at three levels (every 64 epochs, every 16 epochs, every epoch), each against
+the latest earlier node of its own level or a coarser one, so a state is at
+most 21 diffs away from its snapshot. Snapshots store the validator supernodes once, content-addressed and
 reference-counted; a diff patches the few changed validators of a supernode
 inline instead of storing a new 31 KB copy. The same store is the foundation for an archive node
 (phase 2); offloading exited validators from memory (phase 3) was attempted and
@@ -32,7 +36,12 @@ teku --network=mainnet --data-storage-mode=minimal --Xdata-storage-state-diffs
 ```
 
 - Works on RocksDB and LevelDB V6 databases (`V6`, `LEVELDB2`, `ROCKSDB_TREE`,
-  `LEVELDB_TREE`); V4/V5 databases are rejected at startup.
+  `LEVELDB_TREE`); `V4`, `V5` and `LEVELDB1` databases are rejected at startup.
+- On RocksDB the node and supernode columns are static-data columns: in a
+  database that uses blob files (`--data-storage-rocksdb-blob-db-enabled`, the
+  default for new databases; an existing one keeps the mode recorded in
+  `blob-db-mode.txt`) their values are stored in blob files. Nothing else
+  changes, and both AWS boxes were moved to blob files without a resync.
 - An existing database is migrated in place on first start: a snapshot node is
   written from the stored finalized state and `LATEST_FINALIZED_STATE` is
   deleted, in one transaction. A fresh database writes its anchor as a snapshot.
@@ -145,6 +154,8 @@ ratio is the delta compression ratio), `write_seconds`,
 `write_phase_seconds_total{phase}`, `reconstruct_seconds`,
 `reconstruct_chain_length`, `base_cache_total{result}`,
 `verification_failures_total`, `window_start_epoch` (archive only); plus
+`storage_state_supernodes_total{op}`,
+`storage_state_supernode_inserted_bytes_total` and
 `storage_store_state_diff_nodes_skipped_total`.
 
 ## Measured so far
@@ -165,32 +176,63 @@ migration path, with `verify-state-diffs` clean on both.
 | Extra live heap vs stock node (A/B, same build) | +0.7 GB | |
 | Errors, verification failures, skipped nodes in 7 h | 0 / 0 / 1 (handled) | 0 / 0 / 0 |
 
-So on a mainnet prune node, bytes written for states drop by roughly 30 to 50
-times, and the on-disk footprint of state storage by about 3.5 times, for about
-0.7 GB more heap.
+So on a mainnet prune node, with payload version 1, bytes written for states
+dropped by roughly 30 to 50 times, and the on-disk footprint of state storage
+by about 3.5 times, for about 0.7 GB more heap. The heap figure predates the
+base cache sizing of decisions log 49 and was not measured again.
 
 Since then, on mainnet:
 
 - **Payload version 2** (decisions log 75; local archive clone, 2,160 node
   writes): the compressed delta section is 19.5 times smaller than raw and
-  supernode patches take 6.4 KB per node. A node costs about 1.8 MiB per epoch
-  on disk, about 0.4 GiB per day of history, most of it the participation
-  leaves, which are stored uncompressed. Node writes take 70 ms on average
+  supernode patches take 6.4 KB per node. Node writes take 70 ms on average
   while syncing (walk 59 ms, encode 9.6 ms), and a 17-link anchor chain
   rebuilds in 1.23 s.
+- **Node size** (decisions log 93; both AWS boxes, 7 days to 2026-11-26):
+  1.23 MB for a one-epoch node, 2.46 MB at the 16-epoch level, 3.39 MB at the
+  64-epoch level and 13.0 MB per snapshot; 1.3 MB on average, about 0.3 GB
+  per day of history. In October the same nodes took about 1.8 MiB on disk
+  (decisions log 75).
+- **What those nodes are made of** (measured 2026-12-02 on the mainnet
+  checkpoint states of epochs 493,184 and 493,185, encoded as the builds on
+  the boxes do): the one-epoch node is 1.37 MB, of
+  which 1.1 MB are 40,268 leaves of `pending_deposits`, 0.21 MB the compressed
+  balance and inactivity deltas and 48 KB the participation leaves. That epoch
+  took 8 deposits off the front of a queue of 6,776 and added none: every
+  remaining deposit moved to a new position, so the diff holds the whole queue
+  again. The size of those nodes therefore follows the length of that queue
+  (about 165 bytes per queued deposit and node), which is why it changed
+  between October and November. The snapshot of the same state is 12.5 MB.
+- **Queue shifts stored as copies** (2026-12-02, measured locally on real
+  mainnet states, not soaked): a queue that shifted is now stored as one copy
+  entry per element left, about 10 bytes, pointing at the element in the
+  base. The same one-epoch node is 0.33 MB instead of 1.37 MB and a 16-epoch
+  node 0.56 MB instead of 1.73 MB, with the same state root. On that state
+  forked to Gloas, where the PTC window shifts the same way, a one-epoch node
+  is 0.44 MB instead of 1.77 MB. The payload format and the reading side are
+  unchanged: nodes written before and after the change form one chain and a
+  database needs no migration.
 - **Restart** (decisions log 49, 50): the anchor reconstructed at startup seeds
   the base cache and every reconstruction stops at the first cached node of
   its chain. After a restart at a mid-period anchor the startup reconstruction
   walked 12 links in about 1.2 s and the first node write rebuilt its parent
   in 1 link under 0.25 s, where it took 14.5 s before.
-- **Archive retention window** (payload version 1, decisions log 61):
-  historical reads take 1.6-3 s at a checkpoint slot, plus block replay inside
-  the epoch.
-- **AWS boxes** (decisions log 78, 82): the minimal box wrote 3,452 nodes in
-  15 days at head with no verification failure and no storage error. On the
-  archive box the nodes take 6.7 GiB next to 770 GiB of blocks, and an offline
-  verify of 5,046 nodes is clean in 79 s. Full GCs come with syncing and stop
-  at head.
+- **Historical reads** on the archive box (2026-11-17 to 27): a state root
+  request for a random finalized slot (the state is rebuilt, 32 bytes are
+  returned) takes 6 to 13 s, of which the DAG reconstruction is 1.4 to 1.9 s;
+  the rest, block replay inside the epoch included, was not broken down. The
+  same request for an unfinalized slot takes up to 2.5 s on both boxes, with
+  no reconstruction.
+- **AWS boxes** (decisions log 78, 82, and the soak since): five weeks at head
+  with no verification failure. The one storage incident was the archive's
+  volume filling up with backfilled blocks on 2026-11-06; its data for the
+  following week is not counted. On 2026-11-30 the archive held 9,370 nodes
+  in 13.4 GB (1.4 MB each) and 40,719 supernodes in 0.63 GB, next to 874 GB
+  of blocks; the offline verify of 2026-12-01 (9,661 nodes, 41,798
+  supernodes) is clean in 2 min 40 s. On the minimal box the two columns take
+  about 0.16 GB once compacted. Live heap after a full GC (2026-11-17): 2.2 GB
+  on the minimal box and 3.6 GB on the archive; no stock node was measured
+  next to them. Full GCs come with syncing and stop at head.
 
 ## Known limits
 
@@ -208,12 +250,28 @@ Since then, on mainnet:
   `verify-state-diffs`, or keep archive mode until that node is finalized or
   pruned.
 - Archive databases use the prune levels: an old epoch costs a snapshot plus
-  up to 21 diffs, and a snapshot of about 20 MB is written every 256 epochs.
+  up to 21 diffs, and a snapshot of about 13 MB is written every 256 epochs.
+- On a windowed archive, when the checkpoint blocks of two consecutive epochs
+  at the window start were skipped and the start moved over both in one
+  finalization, reads of those epochs return empty until the window has
+  passed them (decisions log 88).
+- A historical read that races the window moving past its epoch fails with a
+  verification error, counted in `verification_failures_total`, where the
+  answer should be empty (decisions log 88).
 - The base cache holds 3 trees at the finest level and 1 at each coarser
-  level and is not configurable (decisions log 49). The A/B of the first soak
-  measured 0.7 GB more live heap than a stock node.
-- Participation leaves are not compressed by the application and are most of
-  a node's bytes (decisions log 75).
+  level and is not configurable (decisions log 49). The 0.7 GB of extra live
+  heap measured in the first soak predates this sizing; the extra heap of the
+  current build against a stock node is not measured.
+- A node's size still follows the length of the pending queues, which the
+  node does not control, but at about 10 bytes per queued element and node
+  instead of about 165 (see Measured so far): a queue that shifted is stored
+  as copies, not as its elements again. This covers `pending_deposits`,
+  `pending_partial_withdrawals` and `pending_consolidations`, and from Gloas
+  the PTC window and the builder pending payments and withdrawals. The nodes
+  on the soak boxes were written before this and hold the queues in full. The
+  leaves section is not compressed by the application, and compressing it
+  would gain little: deposit keys and signatures do not compress (zstd took
+  16% off the node measured before the change).
 - Retention after a long non-finality period decodes every intermediate
   node's payload in one transaction. Measured warm at about 2 ms per node;
   reading the nodes back from disk is the larger part (decisions log 89, 93).
@@ -226,10 +284,19 @@ Since then, on mainnet:
 
 ## Next steps
 
-- Soak longer: the archive over weeks, a longer retention window, and reorgs
-  at epoch boundaries; flip the default after a clean multi-week run.
-- Payload version 3: compress the leaves section like the deltas (decisions
-  log 75). Gloas adds `ptc_window`, about 0.4 MB per epoch.
+- Soak longer: a longer retention window, and reorgs at epoch boundaries.
+- The stall test that gates the default (decisions log 87): the same workload
+  with finality stalls of growing length on this branch and on master, with
+  restarts during the stall and during recovery. Not run yet; the cleanup
+  options for when finality returns wait for its result (decisions log 89).
+- The way into master: staged pull requests behind the hidden flag, prune and
+  minimal modes first, archive mode later, the default last (decisions log
+  90). The decisions to take before the first one are in decisions log 91.
+- Soak the queue copies (in the branch since 2026-12-02, measured locally
+  only): node sizes by level on the boxes, and a Gloas network with real
+  blocks, where the builder fields are not empty. Compressing the leaves
+  section, the earlier candidate for smaller nodes (decisions log 75), would
+  gain about 2% on disk over RocksDB's own compression.
 - Archive: configurable coarse levels above 256 epochs, and the
   `--reconstruct-historic-states` integration (spec 5.11).
 - Reconstruction anchor: let a fresh node supply an older finalized state so

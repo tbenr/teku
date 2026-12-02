@@ -16,6 +16,7 @@ package tech.pegasys.teku.infrastructure.statediff;
 import static org.assertj.core.api.Assertions.assertThat;
 import static tech.pegasys.teku.infrastructure.statediff.SyntheticState.SCHEMA;
 
+import it.unimi.dsi.fastutil.ints.IntSet;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -35,7 +36,8 @@ class TreeDiffRoundTripPropertyTest {
   private static final int VALIDATOR_FIELD_COUNT = 8;
 
   private final Map<Bytes32, Bytes> supernodeStore = new HashMap<>();
-  private final TreeDiffer differ = new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS);
+  private final TreeDiffer differ =
+      new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS, IntSet.of());
   private final SupernodeSource source = TestTreeDiffs.source(supernodeStore);
   private final TreeDiffApplier applier = new TreeDiffApplier(SCHEMA);
 

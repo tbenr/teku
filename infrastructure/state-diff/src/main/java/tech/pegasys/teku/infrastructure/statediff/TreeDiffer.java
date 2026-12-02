@@ -18,6 +18,9 @@ import it.unimi.dsi.fastutil.ints.IntList;
 import it.unimi.dsi.fastutil.ints.IntOpenHashSet;
 import it.unimi.dsi.fastutil.ints.IntSet;
 import it.unimi.dsi.fastutil.ints.IntSets;
+import it.unimi.dsi.fastutil.longs.Long2LongMap;
+import it.unimi.dsi.fastutil.longs.Long2LongMaps;
+import it.unimi.dsi.fastutil.longs.Long2LongOpenHashMap;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
@@ -26,8 +29,11 @@ import java.util.function.BiConsumer;
 import java.util.stream.IntStream;
 import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
+import tech.pegasys.teku.infrastructure.ssz.schema.ListSchemaUtil;
+import tech.pegasys.teku.infrastructure.ssz.schema.SszCollectionSchema;
 import tech.pegasys.teku.infrastructure.ssz.schema.SszContainerSchema;
 import tech.pegasys.teku.infrastructure.ssz.schema.SszSchema;
+import tech.pegasys.teku.infrastructure.ssz.schema.SszVectorSchema;
 import tech.pegasys.teku.infrastructure.ssz.schema.collections.SszUInt64ListSchema;
 import tech.pegasys.teku.infrastructure.ssz.tree.BranchNode;
 import tech.pegasys.teku.infrastructure.ssz.tree.GIndexUtil;
@@ -53,6 +59,23 @@ import tech.pegasys.teku.infrastructure.statediff.TreeDiff.ZeroedEntry;
  * is the zero tree, a patch or a supernode reference for an {@link SszSuperNode}, the data of any
  * other leaf, and recurses into branches.
  *
+ * <p>A queue field is a list only ever changed by popping elements off its front and appending at
+ * its end, or a vector whose elements only move towards its front as new ones enter at its end.
+ * Either moves every element left to another generalized index, so a walk emits them all again.
+ * When the new elements are exactly the base ones less the first of them, followed by any new ones,
+ * the walk of the field stops at each element left and emits it as a copy of its subtree in the
+ * base, or as nothing when the base holds an equal element at that position; the appended elements,
+ * the vacated end and the length are walked as for other fields, as is any other change.
+ *
+ * <p>The two declarations commit to different things. A delta field is part of the format: it is
+ * written as a delta entry, whatever its values did, and a chain that holds a delta entry for a
+ * field rejects a later diff writing that field any other way (see {@link
+ * TreeDiffApplier.ChainApplication}). Between two diffs of a chain a field may thus become a delta
+ * field but may not stop being one. A queue field is a hint: it is written with the entries of any
+ * other field, a copy only for an element found equal to one of the base, and exactly as a field
+ * that is no queue when it did not change as one. An applier knows nothing of it, and diffs made
+ * with and without it apply in one chain.
+ *
  * <p>A changed supernode whose base is a non-empty supernode of the same depth, and which has at
  * least as many elements, is compared element by element and emitted as a patch of the changed and
  * appended elements when that takes fewer bytes than a whole reference: the reference's 32-byte
@@ -73,13 +96,32 @@ public final class TreeDiffer {
 
   private final SszContainerSchema<?> schema;
   private final IntSet deltaFieldIndices;
+  private final IntSet queueFieldIndices;
   private final long[] fieldGIndices;
   private final int[][] copySourceCandidates;
 
-  public TreeDiffer(final SszContainerSchema<?> schema, final IntSet deltaFieldIndices) {
+  public TreeDiffer(
+      final SszContainerSchema<?> schema,
+      final IntSet deltaFieldIndices,
+      final IntSet queueFieldIndices) {
     this.schema = schema;
     this.deltaFieldIndices = IntSets.unmodifiable(new IntOpenHashSet(deltaFieldIndices));
+    this.queueFieldIndices = IntSets.unmodifiable(new IntOpenHashSet(queueFieldIndices));
     final int fieldCount = schema.getFieldsCount();
+    this.queueFieldIndices.forEach(
+        (final int fieldIndex) -> {
+          if (fieldIndex < 0
+              || fieldIndex >= fieldCount
+              || !(schema.getChildSchema(fieldIndex) instanceof SszCollectionSchema<?, ?> queue)
+              || queue.getElementSchema().isPrimitive()
+              || queue.getSuperNodeLayout().isPresent()) {
+            throw new IllegalArgumentException(
+                "Queue field "
+                    + fieldIndex
+                    + " is not a list or vector of element nodes of "
+                    + schema);
+          }
+        });
     this.deltaFieldIndices.forEach(
         (final int fieldIndex) -> {
           if (fieldIndex < 0
@@ -139,6 +181,10 @@ public final class TreeDiffer {
           collector.copied.add(new CopiedEntry(fieldGIndex, fieldGIndices[copySource]));
           continue;
         }
+        if (queueFieldIndices.contains(fieldIndex)) {
+          collector.diffQueue(fieldIndex, fieldGIndex, baseNode, targetNode);
+          continue;
+        }
       }
       collector.diffSubtree(fieldIndex, fieldGIndex, baseNode, targetNode);
     }
@@ -169,6 +215,47 @@ public final class TreeDiffer {
       }
     }
     return -1;
+  }
+
+  /**
+   * How many elements were popped off the front of a list of {@code baseElements} to make the list
+   * of {@code targetElements}: the fewest for which the target starts with all the base elements
+   * after them, compared by root and leaf data; 0 when none were popped or none of the base is
+   * left.
+   */
+  private static int popped(
+      final List<TreeNode> baseElements, final List<TreeNode> targetElements) {
+    final int baseCount = baseElements.size();
+    for (int popped = Math.max(0, baseCount - targetElements.size());
+        popped < baseCount;
+        popped++) {
+      int kept = 0;
+      while (popped + kept < baseCount
+          && sameElement(baseElements.get(popped + kept), targetElements.get(kept))) {
+        kept++;
+      }
+      if (popped + kept == baseCount) {
+        return popped;
+      }
+    }
+    return 0;
+  }
+
+  private static List<TreeNode> elements(
+      final SszCollectionSchema<?, ?> queueSchema, final TreeNode queue) {
+    final int length =
+        queueSchema instanceof SszVectorSchema<?, ?> vectorSchema
+            ? vectorSchema.getLength()
+            : ListSchemaUtil.getLength(queue);
+    final List<TreeNode> elements = new ArrayList<>(length);
+    for (int i = 0; i < length; i++) {
+      elements.add(queue.get(queueSchema.getChildGeneralizedIndex(i)));
+    }
+    return elements;
+  }
+
+  private static boolean sameElement(final TreeNode a, final TreeNode b) {
+    return a.hashTreeRoot().equals(b.hashTreeRoot()) && sameLeafData(a, b);
   }
 
   /**
@@ -302,8 +389,41 @@ public final class TreeDiffer {
     private final List<CopiedEntry> copied = new ArrayList<>();
     private final List<DeltaEntry> deltas = new ArrayList<>();
 
+    /**
+     * While a queue field that had elements popped is walked: the generalized index in the base of
+     * each element left, by its generalized index in the target. Empty otherwise.
+     */
+    private Long2LongMap movedElementSources = Long2LongMaps.EMPTY_MAP;
+
     private Collector(final BiConsumer<Bytes32, Bytes> sink) {
       this.sink = sink;
+    }
+
+    /**
+     * Emits the entries that turn {@code baseNode}, the queue field {@code fieldIndex} at {@code
+     * gIndex}, into {@code targetNode}: the walk of the field, told where in the base each element
+     * left sits when elements were popped, so that it emits those as copies.
+     */
+    private void diffQueue(
+        final int fieldIndex,
+        final long gIndex,
+        final TreeNode baseNode,
+        final TreeNode targetNode) {
+      final SszCollectionSchema<?, ?> queueSchema =
+          (SszCollectionSchema<?, ?>) schema.getChildSchema(fieldIndex);
+      final List<TreeNode> baseElements = elements(queueSchema, baseNode);
+      final int popped = popped(baseElements, elements(queueSchema, targetNode));
+      if (popped > 0) {
+        final Long2LongMap sources = new Long2LongOpenHashMap(baseElements.size() - popped);
+        for (int i = popped; i < baseElements.size(); i++) {
+          sources.put(
+              GIndexUtil.gIdxCompose(gIndex, queueSchema.getChildGeneralizedIndex(i - popped)),
+              GIndexUtil.gIdxCompose(gIndex, queueSchema.getChildGeneralizedIndex(i)));
+        }
+        movedElementSources = sources;
+      }
+      diffSubtree(fieldIndex, gIndex, baseNode, targetNode);
+      movedElementSources = Long2LongMaps.EMPTY_MAP;
     }
 
     /**
@@ -316,6 +436,14 @@ public final class TreeDiffer {
         final long gIndex,
         final TreeNode baseNode,
         final TreeNode targetNode) {
+      final long movedFrom = movedElementSources.get(gIndex);
+      if (movedFrom != 0) {
+        // No generalized index is 0, the value a map returns for a key it does not hold
+        if (baseNode == null || !sameElement(baseNode, targetNode)) {
+          copied.add(new CopiedEntry(gIndex, movedFrom));
+        }
+        return;
+      }
       final Bytes32 targetRoot = targetNode.hashTreeRoot();
       final boolean sameRoot = baseNode != null && baseNode.hashTreeRoot().equals(targetRoot);
       final TreeNode zeroTree = TreeUtil.ZERO_TREES_BY_ROOT.get(targetRoot);

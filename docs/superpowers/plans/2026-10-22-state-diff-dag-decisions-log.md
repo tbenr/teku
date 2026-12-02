@@ -388,7 +388,8 @@ neither blocks the working version):
     figure came from gzip. Application-level compression of the delta section
     (zstd or gzip) is the contained change the design reserved for this case
     (D9, spec 6.3); expected to bring a mainnet epoch node from ~3 MB to well
-    under 1 MB on disk regardless of compaction level.
+    under 1 MB on disk regardless of compaction level. Corrected by 99: the
+    bottom-most level is LZ4 too; the ratio argument stands.
 
 Correction to entry 41 from the per-section metrics on the final build: a
 finest-level mainnet epoch node sampled after the restart had deltas 4.03 MB
@@ -777,9 +778,10 @@ checkpoint nodes went through the DAG.
     `section_bytes_total{section=deltas|deltas_compressed}` on the next soak;
     entry 61's LZ4 figure (nodes 1.47 MiB on disk for 5.35 MB raw) is the
     comparison, and compression before RocksDB also covers the bottom-most
-    level, which Teku leaves uncompressed. Not chosen: the native zstd (a
-    platform-dependent path for the same format), a higher zstd level (not
-    offered by the Java compressor), one frame for the whole section (fields
+    level, which Teku leaves uncompressed (corrected by 99: it is LZ4 too).
+    Not chosen: the native zstd (a platform-dependent path for the same
+    format), a higher zstd level (not offered by the Java compressor), one
+    frame for the whole section (fields
     differ in statistics and a per-field frame keeps each block independent).
     Before allocating a block a reader checks that the raw length equals the
     frame header's content size and is at most 32768 times the frame size
@@ -1038,7 +1040,7 @@ checkpoint nodes went through the DAG.
 
 ## Payload v2 soak on the local mainnet clone (2026-10-29, build 31634aa01c)
 
-75. **DERIVED. Payload v2 on mainnet: deltas solved, participation leaves now dominate.**
+75. **DERIVED. Payload v2 on mainnet: deltas solved, participation leaves now dominate.** Corrected by 99: the leaves are the shifted deposit queue, the bottom level is compressed, and payload v3 gains 2%.
     Fresh clone `soak/mainnet-v4` (archive + 4096-slot window, -Xmx8g), synced
     from the Oct-19 anchor to head ("Syncing completed" 10:41 local), stopped
     at slot 15,537,142 / finalized 485,533. Over 2,160 node writes:
@@ -1912,7 +1914,8 @@ branch is cut yet.
     factor. The live figures also disagree with the section averages of entry
     75 (65,700 leaves, about 2.2 MB per node), which entry 89 uses for its
     3.5 GB per week; the cause is not traced. At 1.3 MB a one-week stall is
-    about 2.1 GB per branch.
+    about 2.1 GB per branch. Traced in 99: the leaves follow the length of
+    the deposit queue, and so does this sizing.
 
     **Delete (`deleteNodes`, one transaction per row).**
     - 50 nodes, 137 MB: 76 ms, 1.5 ms per node.
@@ -2586,3 +2589,222 @@ branch is cut yet.
     **Not done.** No run on a real network database or on mainnet, and no
     interrupted run on a real database (the tests cover it). The CLI command
     has no automated test (as `verify-state-diffs`).
+
+
+## Queue shifts stored as copies (2026-12-02, on tip 10ce9c2a59)
+
+99. **RULING (Enrico), then DERIVED. A node's bytes are the shifted `pending_deposits` queue, not participation: a field declared as a queue has its shift stored as copies of the base's elements, with no format change, and each declaration states what it commits to.**
+
+    **Ruling.** Enrico, on the review of this log
+    (`state-diff-decisions-review-2026-12-02.md` in the main checkout, not
+    committed): he asked whether the queues could be hinted the way the delta
+    fields are, instead of found by encoding a field twice and comparing; had
+    the resulting form applied, extended to vectors and the Gloas fields; and
+    required the compatibility assumptions to be clear where such hints are
+    declared. Everything below is derived.
+
+    **Finding (measured).** Real mainnet finalized states of epochs 493,184,
+    493,185, 493,186, 493,192 and 493,200, diffed locally with the branch's
+    encoder. For 493,185, 493,186 and 493,200 the result equals what the
+    archive box has stored, in total and section by section. The one-epoch
+    node 493,184 -> 493,185 is 1,369,970 bytes:
+    - `pending_deposits` leaves: 40,268 leaves, about 1,105,000 bytes, 81%;
+    - compressed deltas (balances, inactivity scores): 206,617 bytes, 15%;
+    - `previous_epoch_participation` leaves: 1,407 leaves, about 48,000
+      bytes, 3.5%;
+    - patches (8 validators) and everything else: about 10,000 bytes.
+
+    That epoch took 8 deposits off the front of a queue of 6,776 and appended
+    none. No byte of the queue is new, but every remaining deposit sits 8
+    positions lower, so each of its leaves has a new generalized index and
+    the differ wrote them all: about 6 leaves and 165 bytes per queued
+    deposit, in every node written while the queue is being consumed, which
+    on mainnet today is every epoch. Node size follows the length of the
+    deposit queue, which anyone can lengthen at 1 ETH per entry and which
+    drains at 16 entries per epoch at most.
+
+    **Stored on the archive box** (21 nodes of 2026-12-01 and 02, see "Run by
+    hand"). A node diffs against the latest earlier node of its own level or
+    coarser, so every 16-epoch node spans 16 epochs. Snapshot 12.30 MB;
+    64-epoch nodes 2.94 MB on average (2.66 to 3.54, 6 read), 47% of it
+    leaves of the three queues; 16-epoch nodes 2.03 MB (1.73 to 2.44, 9
+    read), 60%; one-epoch nodes 1.39 MB (1.37 to 1.41, 5 read), 81%. Per 256
+    epochs (1, 3, 12 and 240 nodes): 380 MB, which is 334 MB per day.
+
+    **Encoding.** `BeaconStateDiffSupport.QUEUE_FIELDS` lists the fields next
+    to `DELTA_FIELDS`, and both go to the `TreeDiffer` constructor:
+    `pending_deposits`, `pending_partial_withdrawals`,
+    `pending_consolidations`, and from Gloas `builder_pending_withdrawals`
+    and the vectors `builder_pending_payments` and `ptc_window`. For a listed
+    field the differ looks up the element nodes of base and target and finds
+    the fewest elements popped, `k`, such that the target begins with
+    `base[k..]` (elements compared by cached root, then leaf data). With
+    `k > 0` it maps the target generalized index of every surviving element
+    to its index in the base and runs the ordinary walk of the field, which
+    stops at each mapped element: a `COPIED` entry (target, source) when the
+    element differs from what the base holds at that position, nothing when
+    it is equal. The vacated end, the appended elements and the length come
+    out of the same walk, as for any field. With `k = 0` (nothing popped, or
+    any other change) the field is walked as before. Bounded lists,
+    progressive lists and vectors go through the same code; a vector's length
+    is its schema's.
+
+    Nothing else changes. `COPIED` entries already carried arbitrary
+    generalized indexes and the applier already resolved them against the
+    base; only the differ limited them to whole fields. Codec, applier,
+    payload version and record layout are untouched, so binaries before and
+    after this change read each other's nodes and no database is migrated.
+    Main code: `TreeDiffer` +129 / -1 and `BeaconStateDiffSupport` +39 / -3,
+    27 of those lines being the declaration comments.
+
+    **What a declaration commits to** (written at `QUEUE_FIELDS`, at
+    `DELTA_FIELDS` and in the `TreeDiffer` class comment).
+    - A queue field is a hint. Its copies are entries any reader applies,
+      each written only for an element found equal to one of the base, and a
+      field that did not change as a queue is stored exactly as if it were
+      not listed. Fields can be added and removed freely, and nodes written
+      with different lists form one chain.
+    - A delta field is part of the stored format. Any change of values is
+      stored correctly, only in more bytes when the values jump. But
+      `TreeDiffApplier.ChainApplication` folds a field's deltas along a chain
+      and rejects a later diff that writes the field with any other entry.
+      Adding a field to `DELTA_FIELDS` is therefore compatible with the nodes
+      already stored; removing one makes every node written after the removal
+      on top of a node written before it unreadable.
+    - Both need a shape in every milestone that has the field: a uint64 list
+      for a delta field; a list or vector with a tree node per element (no
+      primitive elements, no supernode layout) for a queue field. The
+      `TreeDiffer` constructor checks it, and `BeaconStateDiffSupport` builds
+      a differ when a milestone is first written, so on a node a wrong
+      declaration would surface at the first write in that fork.
+      `BeaconStateDiffSupportTest` builds the differ of every milestone, so
+      it fails in CI instead.
+
+    **Measured, Fulu** (state root and full SSZ equal after decode and apply
+    in every case; bytes before -> after):
+    - 493,184 -> 493,185 (8 deposits popped): 1,369,970 -> 332,412, 76%
+      less. What is left: deltas 207 KB, copies 68 KB, other leaves 54 KB;
+    - 493,185 -> 493,186 (8 deposits and 13 consolidations popped):
+      1,411,321 -> 361,072;
+    - 493,184 -> 493,192, 8 epochs: 1,615,816 -> 461,296;
+    - 493,184 -> 493,200, 16 epochs (deposits 123 popped and 10 appended,
+      consolidations 171 and 0, partial withdrawals 5 and 2): 1,729,472 ->
+      561,632, 68% less.
+
+    Per level, estimated for each node read from the box as its bytes less
+    the queue leaves plus 10 bytes per surviving element (off by 0%, -1.5%
+    and +2% against the three nodes also encoded locally): 64-epoch 1.67 MB,
+    16-epoch 0.91 MB, one-epoch 0.35 MB, snapshot unchanged. Per 256 epochs
+    about 112 MB instead of 380, per day 98 MB instead of 334.
+
+    Cost, same JVM, best of 11. Differ walk: 38.2 -> 39.3, 37.5 -> 38.7 and
+    38.8 -> 40.4 ms on the three short diffs, 38.6 -> 41.3 ms on the 16-epoch
+    diff (the element lookup of both lists, 2.1 ms timed alone). Decode and
+    apply of one link: 36.3 -> 30.3 and 35.9 -> 30.2 ms on the one-epoch
+    diffs, 38.6 -> 33.1 ms on the 16-epoch diff.
+
+    **Measured, Gloas** (the state of epoch 493,184 forked to Gloas at
+    493,185 and advanced two epochs over empty slots: no blocks, no builder
+    payments, no participation changes; root and SSZ equal). One-epoch node:
+    1,767,298 bytes before, 721,848 with the three queues, 443,704 with
+    `ptc_window` declared too. `ptc_window` is 393,216 bytes of leaves in
+    every node, two thirds of them last epoch's entries moved 32 slots down;
+    declared, it is 64 copies and 131,072 bytes of leaves. That helps
+    one-epoch nodes only, the window being three epochs long. Estimate per
+    256 epochs, from the Fulu box figures: 487, 219 and 152 MB. The walk
+    shows no cost (80.3, 80.5, 80.0 ms); decode and apply 51.2 -> 45.8 ->
+    44.3 ms.
+
+    **Not chosen.**
+    - Compressing the leaves section, the payload v3 of entry 75. zstd takes
+      the leaves section of the real node from 1,159,462 to 936,271 bytes
+      (1.2x), and on disk the whole payload gains 2% over what RocksDB's LZ4
+      already does to it (1,144,887 against 1,169,500). The leaves are
+      deposit public keys and signatures.
+    - One shift entry per field in a new payload section, the applier
+      rebuilding the list: 264,687 instead of 332,412 bytes on the one-epoch
+      node and 460,238 instead of 561,632 on the 16-epoch node, for +244 /
+      -20 main lines and a payload version that binaries before it reject.
+    - Finding the shift without a declaration (the first prototype: every
+      list encoded both ways and the smaller kept, the copies applied to a
+      scratch tree and the field walked again): the same bytes, 9 to 12 ms
+      on the walk instead of 1 to 3, +145 / -4 main lines, and a differ that
+      depends on the applier.
+
+    **Earlier entries this corrects.**
+    - 75: the leaves were not "one full participation list per epoch node"
+      but the shifted deposit queue, and its payload v3 is the first item
+      above. Its 65,700 leaves per node against the 40,500 of entry 93, a
+      difference 93 left untraced, is the length of the queue: about 6 leaves
+      per queued deposit, so 40,500 with the queue of about 6,800 of late
+      November. 65,700 would be a queue of about 11,000 (inferred, not
+      measured: the nearest state at hand, of 2026-11-20, holds 9,676).
+    - 42, 63, 75 and spec 6.3: the bottom-most RocksDB level is not
+      uncompressed. `bottomMostCompressionType = DISABLE_COMPRESSION_OPTION`
+      means the option is not set, and the level then uses `compression`,
+      which is LZ4 (`GetCompressionType` in
+      `db/compaction/compaction_picker.cc`, read in the 10.10.1 source).
+      On-disk bytes were close to raw because the content does not compress:
+      LZ4 takes 15% off the real node, zstd 16%. The case for compressing the
+      deltas in the application rests on the ratio alone (19.5x in entry 75
+      against LZ4's 2.8x in entry 42).
+    - 86, E3: its benchmark input, participation rewritten on every link
+      (68,750 leaves), modelled the reading of entry 75. Its 11 ms per link
+      are real work on that many leaves; with the copies a one-epoch node
+      holds about 1,700.
+    - 89 and 93: the stall backlog was sized at 2.2 MB, then 1.3 MB per
+      node. Before this change a one-epoch node is about 0.27 MB plus 165
+      bytes per queued deposit (deposits queued before a stall keep being
+      processed, so the nodes of a stall carry the shift too); after it,
+      about 0.33 MB at today's queue.
+    - Spec 6.2 described `COPIED` as "subtrees equal to another field of the
+      base (participation rotation)"; it now also carries the elements of a
+      shifted queue.
+
+    **Spec.** 6.1 gains the queue fields and what the two declarations
+    commit to, 6.2 the wider `COPIED`, 6.3 the compressed bottom level and
+    the sizes measured here.
+
+    **Tests.** New `TreeDifferQueueTest`: `diffsQueueChanges` on a bounded
+    and a progressive list (popped; popped and appended; more popped than
+    kept; elements of zeros popped; one of 300 popped; one of equal elements
+    popped; and, each to be stored as a field that is no queue, append only,
+    emptied, refilled, filled from empty, changed in place, swapped, popped
+    with the rest changed); the shifted list sharing the base's element
+    nodes; a chain of shifts applied without hashing in between; a vector
+    whose elements move to its front and one changed in place;
+    `appliesAChainOfDiffsMadeWithAndWithoutTheQueueDeclaration`; a declared
+    field of the wrong shape rejected. `TreeDiffChainApplicationTest`:
+    `chainAppliesWhenAFieldBecomesADeltaField` and
+    `chainIsRejectedWhenADeltaFieldStopsBeingOne`. `BeaconStateDiffFuzzTest`
+    (Electra, Fulu, Gloas): `poppedPendingDepositsRoundTripAsCopies` and, on
+    Gloas only, `shiftedPtcWindowRoundTripsAsCopies`. New
+    `BeaconStateDiffSupportTest`. `:infrastructure:state-diff:test` 162 tests
+    and `:storage:test --tests '*statediff*'` 115 tests (2 skipped, the
+    window test before Gloas), no failure, run on the same files in a scratch
+    worktree at `10ce9c2a59`. The storage suite ran with errorprone off:
+    `:storage` at that commit fails `MustBeClosedChecker` at
+    `KvStoreDatabase.java:1018` and `:1036`, lines this change does not
+    touch.
+
+    **Run by hand.** The box was read by a single-file Java program
+    (`NodeComposition.java`, kept with the raw outputs, the measurement
+    harness and the patches not chosen in `tmp/state-diff-review-2026-12-02`
+    of the main checkout), run on the archive box with its own Teku
+    libraries, without sudo, while Teku ran: `RocksDB.openReadOnly`, one
+    point read per node in the node column, `TreeDiffCodec.deserialize`,
+    bytes by section and leaves by state field. About 45 point reads in all;
+    the node reported sync distance 0 afterwards.
+
+    **Not done.** Not soaked: no node has written or read these nodes, and
+    nothing went through `StateDiffDag` and RocksDB end to end. No full
+    build, no reference or acceptance run. Appends on real data are the one
+    16-epoch pair; the rest is synthetic and fuzz. With copies, the 64-epoch
+    figure is the estimate only (no pair of states that far apart) and the
+    16-epoch one rests on one node. The Gloas figures have no blocks behind
+    them, and the two builder fields were empty there, so only the fuzz
+    states exercise their declaration. `k` is found by a plain scan, which is
+    quadratic on long runs of identical elements. On Gloas the walk takes 80
+    ms against 38 ms on Fulu, and decode and apply 51 ms against 36 ms, with
+    or without this change; not looked into. Timings are from one aarch64 VM
+    and compared within one JVM.

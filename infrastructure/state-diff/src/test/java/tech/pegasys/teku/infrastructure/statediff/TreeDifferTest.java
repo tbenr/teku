@@ -69,7 +69,8 @@ class TreeDifferTest {
   private static final TreeNode BASE = SyntheticState.create(new Random(1), VALIDATOR_COUNT);
 
   private final Map<Bytes32, Bytes> supernodeStore = new HashMap<>();
-  private final TreeDiffer differ = new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS);
+  private final TreeDiffer differ =
+      new TreeDiffer(SCHEMA, SyntheticState.DELTA_FIELDS, IntSet.of());
   private final SupernodeSource source = TestTreeDiffs.source(supernodeStore);
   private final TreeDiffApplier applier = new TreeDiffApplier(SCHEMA);
 
@@ -478,7 +479,8 @@ class TreeDifferTest {
     final TreeDiff diff =
         TreeDiffCodec.deserialize(
             TestTreeDiffs.serialize(
-                new TreeDiffer(schema, IntSet.of()).diff(base, target, supernodeStore::put)));
+                new TreeDiffer(schema, IntSet.of(), IntSet.of())
+                    .diff(base, target, supernodeStore::put)));
 
     final TreeNode applied = TestTreeDiffs.apply(new TreeDiffApplier(schema), base, diff, source);
 
@@ -506,7 +508,8 @@ class TreeDifferTest {
     final TreeNode target =
         base.updated(GIndexUtil.gIdxLeftGIndex(schema.getChildGeneralizedIndex(1)), sharedZeroTree);
 
-    final TreeDiff diff = new TreeDiffer(schema, IntSet.of()).diff(base, target, (h, s) -> {});
+    final TreeDiff diff =
+        new TreeDiffer(schema, IntSet.of(), IntSet.of()).diff(base, target, (h, s) -> {});
 
     assertThat(diff).isEqualTo(TestTreeDiffs.EMPTY);
   }

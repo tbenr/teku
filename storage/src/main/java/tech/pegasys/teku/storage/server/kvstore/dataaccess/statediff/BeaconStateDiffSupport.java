@@ -30,7 +30,10 @@ import tech.pegasys.teku.spec.datastructures.state.beaconstate.common.BeaconStat
 /**
  * Binds the generic tree diff engine to beacon states: picks the state schema in effect at a slot
  * and the fields stored as uint64 element deltas ({@code balances} and, from Altair, {@code
- * inactivity_scores}).
+ * inactivity_scores}) and those diffed as queues: from Electra the pending deposits, partial
+ * withdrawals and consolidations, which the state transition only pops from the front of and
+ * appends to, and from Gloas the builder pending withdrawals, a queue as well, and the PTC window
+ * and builder pending payments, vectors whose entries move an epoch towards the front each epoch.
  *
  * <p>Callers diff {@code state.getBackingNode()} trees and rebuild states with {@code
  * schema.createFromBackingNode(tree)}. A diff is only meaningful between trees of the same schema,
@@ -41,8 +44,35 @@ import tech.pegasys.teku.spec.datastructures.state.beaconstate.common.BeaconStat
  */
 public class BeaconStateDiffSupport {
 
+  /**
+   * The fields stored as uint64 element deltas. Part of the stored format, not a hint: a chain that
+   * holds the deltas of a field rejects a later node that stores the field any other way. Adding a
+   * field is compatible with the nodes already stored. Removing one is not: every node written
+   * after the removal on top of a node written before it could not be read. Any change of values is
+   * stored correctly, only in more bytes the less the values resemble those of the base. A field
+   * listed here has to be a uint64 list in every milestone that has it, which the differ of the
+   * milestone checks when it is first built.
+   */
   private static final SszFieldName[] DELTA_FIELDS = {
     BeaconStateFields.BALANCES, BeaconStateFields.INACTIVITY_SCORES
+  };
+
+  /**
+   * The fields the differ looks at as queues. A hint only: it changes how a diff is found, never
+   * what reading one takes. A field found shifted is stored as copies of the base's elements, which
+   * are entries any reader applies, each written only for an element found equal to one of the
+   * base; a field that changed in any other way is stored as if it were not listed. Fields can be
+   * added and removed freely, and nodes written with different lists form one chain. A field listed
+   * here has to be a list or vector with a tree node per element in every milestone that has it,
+   * which the differ of the milestone checks when it is first built.
+   */
+  private static final SszFieldName[] QUEUE_FIELDS = {
+    BeaconStateFields.PENDING_DEPOSITS,
+    BeaconStateFields.PENDING_PARTIAL_WITHDRAWALS,
+    BeaconStateFields.PENDING_CONSOLIDATIONS,
+    BeaconStateFields.BUILDER_PENDING_WITHDRAWALS,
+    BeaconStateFields.BUILDER_PENDING_PAYMENTS,
+    BeaconStateFields.PTC_WINDOW
   };
 
   private final Spec spec;
@@ -58,7 +88,8 @@ public class BeaconStateDiffSupport {
         milestoneAt(slot),
         milestone -> {
           final BeaconStateSchema<?, ?> schema = schemaFor(slot);
-          return new TreeDiffer(schema, deltaFieldIndices(schema));
+          return new TreeDiffer(
+              schema, deltaFieldIndices(schema), fieldIndices(schema, QUEUE_FIELDS));
         });
   }
 
@@ -72,8 +103,13 @@ public class BeaconStateDiffSupport {
   }
 
   public IntSet deltaFieldIndices(final BeaconStateSchema<?, ?> schema) {
+    return fieldIndices(schema, DELTA_FIELDS);
+  }
+
+  private static IntSet fieldIndices(
+      final BeaconStateSchema<?, ?> schema, final SszFieldName[] fields) {
     final IntSet indices = new IntOpenHashSet();
-    for (final SszFieldName field : DELTA_FIELDS) {
+    for (final SszFieldName field : fields) {
       final int index = schema.getFieldIndex(field);
       if (index >= 0) {
         indices.add(index);

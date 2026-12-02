@@ -14,6 +14,7 @@
 package tech.pegasys.teku.storage.server.kvstore.dataaccess.statediff;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assumptions.assumeThat;
 import static tech.pegasys.teku.spec.SpecMilestone.ELECTRA;
 import static tech.pegasys.teku.spec.SpecMilestone.FULU;
 import static tech.pegasys.teku.spec.SpecMilestone.GLOAS;
@@ -27,7 +28,11 @@ import org.apache.tuweni.bytes.Bytes;
 import org.apache.tuweni.bytes.Bytes32;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.TestTemplate;
+import tech.pegasys.teku.infrastructure.ssz.collections.SszUInt64Vector;
 import tech.pegasys.teku.infrastructure.ssz.primitive.SszByte;
+import tech.pegasys.teku.infrastructure.ssz.schema.SszListSchema;
+import tech.pegasys.teku.infrastructure.ssz.schema.SszVectorSchema;
+import tech.pegasys.teku.infrastructure.ssz.schema.collections.SszUInt64VectorSchema;
 import tech.pegasys.teku.infrastructure.ssz.tree.GIndexUtil;
 import tech.pegasys.teku.infrastructure.ssz.tree.GIndexUtil.NodeRelation;
 import tech.pegasys.teku.infrastructure.ssz.tree.TreeNode;
@@ -45,6 +50,7 @@ import tech.pegasys.teku.spec.datastructures.state.beaconstate.BeaconState;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.BeaconStateSchema;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.common.BeaconStateFields;
 import tech.pegasys.teku.spec.datastructures.state.beaconstate.versions.altair.MutableBeaconStateAltair;
+import tech.pegasys.teku.spec.datastructures.state.versions.electra.PendingDeposit;
 import tech.pegasys.teku.spec.generator.ChainBuilder;
 import tech.pegasys.teku.spec.util.DataStructureUtil;
 
@@ -164,6 +170,94 @@ class BeaconStateDiffFuzzTest {
           .as("Chain state %d: hash tree root", i)
           .isEqualTo(expected.hashTreeRoot());
       assertSameState(current, expected, "Chain state " + i);
+    }
+  }
+
+  @TestTemplate
+  @SuppressWarnings("unchecked")
+  void shiftedPtcWindowRoundTripsAsCopies() {
+    final BeaconState seed = dataStructureUtil.randomBeaconState(VALIDATOR_COUNT);
+    final BeaconStateSchema<?, ?> schema = support.schemaFor(seed.getSlot());
+    final int field = schema.getFieldIndex(BeaconStateFields.PTC_WINDOW);
+    assumeThat(field).as("The PTC window is a Gloas field").isNotNegative();
+    final SszVectorSchema<SszUInt64Vector, ?> windowSchema =
+        (SszVectorSchema<SszUInt64Vector, ?>) schema.getChildSchema(field);
+    final SszUInt64VectorSchema<?> committeeSchema =
+        (SszUInt64VectorSchema<?>) windowSchema.getElementSchema();
+    final int slots = windowSchema.getLength();
+    final int shift = spec.getSlotsPerEpoch(seed.getSlot());
+    final List<SszUInt64Vector> committees = new ArrayList<>();
+    for (int i = 0; i < slots + shift; i++) {
+      final List<UInt64> committee = new ArrayList<>();
+      for (int member = 0; member < committeeSchema.getLength(); member++) {
+        committee.add(dataStructureUtil.randomUInt64());
+      }
+      committees.add(committeeSchema.of(committee));
+    }
+    // As the epoch transition does: the slots of the epochs left and those of a new epoch
+    final BeaconState base =
+        seed.updated(
+            s -> s.set(field, windowSchema.createFromElements(committees.subList(0, slots))));
+    final BeaconState target =
+        base.updated(
+            s ->
+                s.set(
+                    field,
+                    windowSchema.createFromElements(committees.subList(shift, slots + shift))));
+
+    final TreeDiff diff = diff(base, target);
+
+    // One copy per slot left
+    assertThat(diff.copied()).hasSize(slots - shift);
+    final TreeNode reconstructed =
+        TestTreeDiffs.apply(
+            support.applierFor(base.getSlot()),
+            base.getBackingNode(),
+            roundTripCodec(diff),
+            supernodeSource);
+    assertThat(reconstructed.hashTreeRoot()).isEqualTo(target.hashTreeRoot());
+    assertSameState(reconstructed, target, "PTC window");
+  }
+
+  @TestTemplate
+  @SuppressWarnings("unchecked")
+  void poppedPendingDepositsRoundTripAsCopies() {
+    final Random rng = new Random(45678);
+    final BeaconState seed = dataStructureUtil.randomBeaconState(VALIDATOR_COUNT);
+    final BeaconStateSchema<?, ?> schema = support.schemaFor(seed.getSlot());
+    final int field = schema.getFieldIndex(BeaconStateFields.PENDING_DEPOSITS);
+    final SszListSchema<PendingDeposit, ?> listSchema =
+        (SszListSchema<PendingDeposit, ?>) schema.getChildSchema(field);
+    for (int trial = 0; trial < NUM_TRIALS; trial++) {
+      final int size = rng.nextInt(40) + 2;
+      final int popped = rng.nextInt(size - 1) + 1;
+      final int appended = rng.nextInt(4);
+      final List<PendingDeposit> queue = new ArrayList<>();
+      for (int i = 0; i < size + appended; i++) {
+        queue.add(dataStructureUtil.randomPendingDeposit());
+      }
+      // As the epoch transition does: the deposits left and the new ones in a list of their own
+      final BeaconState base =
+          seed.updated(s -> s.set(field, listSchema.createFromElements(queue.subList(0, size))));
+      final BeaconState target =
+          base.updated(
+              s ->
+                  s.set(field, listSchema.createFromElements(queue.subList(popped, queue.size()))));
+
+      final TreeDiff diff = diff(base, target);
+
+      // One copy per deposit left
+      assertThat(diff.copied()).hasSize(size - popped);
+      final TreeNode reconstructed =
+          TestTreeDiffs.apply(
+              support.applierFor(base.getSlot()),
+              base.getBackingNode(),
+              roundTripCodec(diff),
+              supernodeSource);
+      assertThat(reconstructed.hashTreeRoot())
+          .as("Trial %d: hash tree root", trial)
+          .isEqualTo(target.hashTreeRoot());
+      assertSameState(reconstructed, target, "Trial " + trial);
     }
   }
 
