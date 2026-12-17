@@ -78,9 +78,9 @@ class FullHotStateStorage implements HotStateStorage {
    * <p>When state diff storage is requested and the database has a full finalized state: write the
    * finalized anchor as a snapshot node, set the mode marker and delete the full state, all in one
    * transaction, then publish the snapshot's outcomes once that transaction is committed. On an
-   * archive database that transaction also puts the anchor's entry of the slot index, and the switch
-   * is logged as a warning: the finalized states the archive stored before it are no longer served.
-   * A database without a finalized state switches when its initial anchor is stored.
+   * archive database that transaction also puts the anchor's entry of the slot index, and the
+   * switch is logged as a warning: the finalized states the archive stored before it are no longer
+   * served. A database without a finalized state switches when its initial anchor is stored.
    */
   @Override
   public Optional<HotStateStorage> prepareForNodeStart(final HotUpdaterSource hotUpdaters) {
